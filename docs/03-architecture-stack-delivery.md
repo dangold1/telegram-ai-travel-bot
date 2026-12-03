@@ -508,20 +508,29 @@ One Node Web Service serves the built React files, the REST and SSE endpoints, a
 
 | Setting | Value |
 |---|---|
+| Repository / branch | `github.com/dangold1/telegram-ai-travel-bot`, `main`; auto-deploy on every commit |
+| Region / plan | Virginia (Neon is in `us-east-1`) / Free |
+| Node.js | From `engines` in `package.json` (`>=22.18 <25`): the backend imports the shared package as TypeScript source, which needs Node's built-in type stripping |
 | Build command | `npm ci --include=dev && npm run build` |
 | Start command | `npm start` |
 | Health check path | `/healthz` |
-| Environment | Every variable in section 6, with `NODE_ENV=production` and `TELEGRAM_WEBHOOK_URL=https://<service>/webhooks/telegram` |
+| Pull request previews | Off (a preview would register the bot's webhook) |
+| Environment | Every variable in section 6 except `PORT` and `TELEGRAM_WEBHOOK_URL`, with `NODE_ENV=production` |
+
+`TELEGRAM_WEBHOOK_URL` is not set on Render: the server registers `${RENDER_EXTERNAL_URL}/webhooks/telegram`, the public URL Render gives every web service. The variable is only for a local tunnel.
 
 ### 8.2 Deployment steps
 
+Deployment is scripted, with no Dashboard steps:
+
 1.  Push the reviewed code to GitHub.
-2.  Create the Render Web Service from the repository with the settings above.
-3.  Add the production environment variables.
-4.  Deploy and verify `/healthz`.
-5.  Confirm that the server registered the Telegram webhook (Telegram `getWebhookInfo` shows the URL and no error).
+2.  Check the Render workspace and existing services through the Render MCP server.
+3.  Create the Web Service with the settings above and its complete environment in one Render API call (`POST /v1/services`), from a local script that reads the values from the local `.env` with `RENDER_API_KEY` and generates new `TELEGRAM_WEBHOOK_SECRET` and `SESSION_SECRET` values. Secret values are never printed or passed through the coding assistant.
+4.  Follow the first deploy and its logs through the Render MCP server; verify `/healthz`.
+5.  Confirm that the server registered the Telegram webhook (Telegram `getWebhookInfo` shows the Render URL and no error).
 6.  Run the reference scenario in the Web chat and in Telegram.
-7.  Keep the demo URL and the bot available during the review period.
+7.  Later pushes to `main` deploy automatically. A single variable is changed with `PUT /v1/services/{id}/env-vars/{key}`, which leaves the others untouched.
+8.  Keep the demo URL and the bot available during the review period. Do not run the local server against the same database and bot meanwhile: its start-up marks in-flight runs failed, and a local `TELEGRAM_WEBHOOK_URL` takes the webhook back.
 
 ### 8.3 Deployment availability
 

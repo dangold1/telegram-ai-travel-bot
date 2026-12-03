@@ -166,8 +166,8 @@ describe("telegram channel", () => {
     await handle(update);
 
     expect(runner.calls.map((c) => c.text)).toEqual(["Tel Aviv to London next Monday"]);
-    // Telegram shows no flight cards, so the reply itself has to list the flights.
-    expect(runner.calls[0]!.flightCards).toBeUndefined();
+    // The flights follow the reply as a numbered list with buttons, so the reply does not list them.
+    expect(runner.calls[0]!.flightCards).toBe(true);
     expect(runner.calls[0]!.trace).toMatchObject({ updateId: update.update_id, channel: "telegram" });
     expect(calls.map((c) => c.method)).toEqual(["sendChatAction", "sendMessage"]);
     expect(calls[0]!.payload).toMatchObject({ chat_id: 7, action: "typing" });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { loadEnv } from "../src/config/env.js";
+import { loadEnv, telegramWebhookUrl } from "../src/config/env.js";
 import { createLogger, errorFields } from "../src/observability/logger.js";
 
 const base = {
@@ -52,6 +52,27 @@ describe("loadEnv", () => {
     expect(loadEnv({ ...base, TELEGRAM_WEBHOOK_URL: "https://x.example/webhooks/telegram" }).TELEGRAM_WEBHOOK_URL).toBe(
       "https://x.example/webhooks/telegram",
     );
+  });
+});
+
+describe("telegramWebhookUrl", () => {
+  it("uses Render's public URL for the webhook when none is set", () => {
+    expect(telegramWebhookUrl(loadEnv({ ...base, RENDER_EXTERNAL_URL: "https://bot.onrender.com" }))).toBe(
+      "https://bot.onrender.com/webhooks/telegram",
+    );
+  });
+
+  it("prefers an explicit webhook URL", () => {
+    const env = loadEnv({
+      ...base,
+      RENDER_EXTERNAL_URL: "https://bot.onrender.com",
+      TELEGRAM_WEBHOOK_URL: "https://tunnel.example/webhooks/telegram",
+    });
+    expect(telegramWebhookUrl(env)).toBe("https://tunnel.example/webhooks/telegram");
+  });
+
+  it("has no webhook URL outside Render", () => {
+    expect(telegramWebhookUrl(loadEnv(base))).toBeUndefined();
   });
 });
 

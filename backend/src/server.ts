@@ -7,7 +7,7 @@ import { createModels } from "./agent/model.js";
 import { createApp } from "./app.js";
 import { createTelegramUpdateRepository } from "./channels/telegram.updates.js";
 import { createTelegramChannel, telegramWebhookHandler } from "./channels/telegram.webhook.js";
-import { loadEnv } from "./config/env.js";
+import { loadEnv, telegramWebhookUrl } from "./config/env.js";
 import { createConversationRepository } from "./conversations/conversation.repository.js";
 import { createConversationService } from "./conversations/conversation.service.js";
 import { createMessageRepository } from "./conversations/message.repository.js";
@@ -81,10 +81,11 @@ async function main() {
     logger.info("server_started", { port: env.PORT, env: env.NODE_ENV, model: env.GEMINI_MODEL });
 
     // Webhook mode only; long polling is never started. A bot token has one webhook, so the
-    // instance that sets this variable is the one that receives Telegram messages.
-    if (env.TELEGRAM_WEBHOOK_URL) {
+    // instance that registers it is the one that receives Telegram messages.
+    const webhookUrl = telegramWebhookUrl(env);
+    if (webhookUrl) {
       telegram.bot.api
-        .setWebhook(env.TELEGRAM_WEBHOOK_URL, {
+        .setWebhook(webhookUrl, {
           secret_token: env.TELEGRAM_WEBHOOK_SECRET,
           // Button presses arrive as callback queries.
           allowed_updates: ["message", "callback_query"],

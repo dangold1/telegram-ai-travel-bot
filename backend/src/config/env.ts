@@ -10,13 +10,25 @@ const envSchema = z.object({
   GEMINI_MODEL: z.string(),
   TELEGRAM_BOT_TOKEN: z.string(),
   TELEGRAM_WEBHOOK_SECRET: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/),
+  /** Set for a local tunnel. On Render it is derived from RENDER_EXTERNAL_URL instead. */
   TELEGRAM_WEBHOOK_URL: z.url({ protocol: /^https$/ }).optional(),
+  /** Set by Render on a web service: its public https://<name>.onrender.com URL. */
+  RENDER_EXTERNAL_URL: z.url({ protocol: /^https$/ }).optional(),
   SESSION_SECRET: z.string().min(32),
   LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
   LLM_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(2),
 });
 
 export type Env = z.infer<typeof envSchema>;
+
+/**
+ * Where Telegram sends updates: the configured URL, else this Render service's own public URL.
+ * Undefined means no webhook is registered (local development without a tunnel).
+ */
+export function telegramWebhookUrl(env: Env): string | undefined {
+  if (env.TELEGRAM_WEBHOOK_URL) return env.TELEGRAM_WEBHOOK_URL;
+  return env.RENDER_EXTERNAL_URL && new URL("/webhooks/telegram", env.RENDER_EXTERNAL_URL).href;
+}
 
 export function loadEnv(source: Record<string, string | undefined> = process.env): Env {
   // An empty value in .env means "not set".
