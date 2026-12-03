@@ -76,6 +76,7 @@ A user can, in the Web UI or in Telegram:
 4.  Change one requirement in a follow-up and receive an updated search that keeps the rest of the context.
 5.  Have their conversation isolated from other users.
 6.  Receive a clear message if the model, the tool or Telegram delivery fails, and be able to try again.
+7.  See what the assistant is doing while it works (thinking, searching, preparing the results), and stop a running answer with Cancel.
 
 ------------------------------------------------------------------------
 
@@ -154,6 +155,19 @@ Keep a single `@langchain/core` and a single `zod` version in the lockfile.
 
 **Core architectural rule:** Web and Telegram adapters translate channel-specific input and output. They contain no Agent prompts, tool-selection logic or business rules. Both call the same `ConversationService`, and the Agent does not know which channel a message came from.
 
+### 3.1 Layers
+
+A message goes down these layers and its events come back up. Each layer knows only the one below it.
+
+| Layer | Files (`backend/src/`) | Owns | Never does |
+|---|---|---|---|
+| Channel adapters | `channels/web.routes.ts`, `middleware/web-session.ts`; `channels/telegram.webhook.ts`, `channels/telegram.render.ts`, `channels/telegram.updates.ts` | Trusted identity, input validation, how progress, results and Cancel look in the channel, delivery | Prompts, tool choice, business rules, writing to `messages` |
+| Adapter contract | `channels/adapter.ts` | The one path every message takes: `present` → `toIncoming` → `processMessage` → `finish` (7.3) | Anything specific to one channel |
+| Conversation Service | `conversations/conversation.service.ts` and the two repositories | Ownership, the transcript, safe retry, one run at a time per conversation, the run registry, progress phases, `cancelRun` (section 6) | Rendering, or knowing how a channel shows anything |
+| Agent runner | `agent/agent.ts`, `agent/errors.ts`, `agent/prompt.ts`, `agent/model.ts` | One run on one thread: the stream mapped to run events, timeout, retry and fallback, taking a cancelled turn back out of the thread, reading `travel` | Ownership checks, transcript rows |
+| Agent graph | Built by `createAgent` (4.1) | The model and tool loop over the thread state | |
+| Persistence | `db/`, `agent/checkpointer.ts` | The application tables and the LangGraph checkpoints, in one PostgreSQL database | |
+
 ------------------------------------------------------------------------
 
 ## 4. Agent Runtime --- LangChain + LangGraph + Gemini
@@ -172,6 +186,25 @@ The Agent has one limited job:
 8.  Maintain the travel context during follow-up messages.
 
 `createAgent` is the starting point and uses LangGraph as its runtime. A custom `StateGraph` is not built unless a concrete workflow later requires explicit nodes.
+
+The graph that `createAgent` builds has two nodes:
+
+``` text
+START ──▶ model_request ──▶ tools ──┐
+               ▲  │                 │
+               │  └──▶ END          │   (END when the model asks for no tool call)
+               └────────────────────┘
+```
+
+| Part | What it is here |
+|---|---|
+| Node `model_request` | One Gemini call with the system prompt and the thread's messages. Its text is what streams to the user |
+| Node `tools` | Runs the tool calls the model asked for. The only tool is `search_flights` |
+| Middleware | The system prompt, the safe tool error, model retry, model fallback and the fallback log. Each wraps a model call or a tool call, so none adds a node |
+| State (checkpointed per thread) | `messages` and `travel` (4.3) |
+| Context (per run, not checkpointed) | `flightCards` and `trace` (4.6) |
+
+The node names matter in two places: the runner streams only text that comes from `model_request`, and a cancelled turn is taken back with a state update written as that node (4.6).
 
 ### 4.2 Model configuration
 
@@ -315,6 +348,7 @@ export const searchFlights = tool(
   async (input, runtime: ToolRuntime) => {
     const result = runFlightSearch(input, new Date()); // pure function over sampleFlights
     if ("error" in result) return JSON.stringify(result);
+    runtime.signal?.throwIfAborted(); // a cancelled run shows no results, see 8
     runtime.writer?.(result); // reaches the client as flight_results, see 4.6
     return new Command({
       update: {
@@ -347,7 +381,7 @@ The assistant is kept on topic by four ordinary means, with no classifier servic
 3.  **Zod validation** --- every tool call is validated before it runs.
 4.  **Backend rules** --- the checks in 4.4, plus ownership and identity handled by the Conversation Service (section 6). The model never supplies an owner, a conversation ID or a thread ID.
 
-System prompt (today's date and weekday are injected on every run so relative dates resolve correctly). The last part of "Style" depends on one capability of the chat, which the channel adapter states with each message (`flightCards`): a chat that shows flight results as cards (Web) gets a summary, a chat without cards (Telegram) gets the list in the text. The agent is not told the channel's name.
+System prompt (today's date and weekday are injected on every run so relative dates resolve correctly). The last part of "Style" depends on one capability of the chat, which the channel adapter states with each message (`flightCards`): a chat that shows the flights itself gets a summary, a chat that cannot gets the list in the text. Both channels state `flightCards: true` today: Web shows cards, and the Telegram adapter sends the flights as its own numbered message with buttons (7.5). The "without cards" block stays in the prompt for a channel that has no structured results; no channel uses it now. The agent is not told the channel's name.
 
 ``` text
 You are Navan Travel Assistant, an AI assistant that helps business travelers plan flights.
@@ -424,11 +458,36 @@ export const agent = createAgent({
   middleware: [
     dynamicSystemPromptMiddleware((_state, runtime) => new SystemMessage({ contentBlocks: [{ type: "text", text: travelAssistantPrompt(new Date(), runtime.context) }] })),
     toolErrorMiddleware({ onError: safeToolError }),
+    fallbackLogs.outcome, // before the retry: sees one model step with all its retries and fallbacks, see 9.6
     modelRetryMiddleware({ maxRetries: env.LLM_MAX_RETRIES, onFailure: "error", retryOn: isTransientLlmError }),
-    modelFallbackMiddleware(fallbackModel),
-    fallbackLogs.tap, // with fallbackLogs.outcome before the retry: logs model_fallback_* once per model step, see 9.6
+    modelFallbackMiddleware(fallbackModel), // these two only when there is a fallback model
+    fallbackLogs.tap,                       // last: wraps every single model call
   ],
 });
+```
+
+The runner around it (`createAgentRunner`) is the only thing the Conversation Service sees:
+
+``` ts
+type AgentRunner = {
+  run(input: AgentRunInput, onEvent?: (event: RunEvent) => void): Promise<{ text: string }>;
+  getTravel(threadId: string): Promise<TravelSnapshot | null>;
+};
+
+type AgentRunInput = {
+  threadId: string;      // one per conversation, resolved by the server
+  messageId: string;     // id of the stored user message; reused on retry
+  text: string;
+  retry?: boolean;
+  signal?: AbortSignal;  // aborted to cancel the run
+  flightCards?: boolean;
+  trace?: Record<string, unknown>;
+};
+
+type RunEvent =
+  | { type: "tool_started" | "tool_completed"; tool: string }
+  | { type: "flight_results"; travel: TravelSnapshot }
+  | { type: "token"; delta: string; restart?: true };
 ```
 
 The agent uses what LangChain and LangGraph already provide instead of its own plumbing:
@@ -439,6 +498,9 @@ The agent uses what LangChain and LangGraph already provide instead of its own p
 -   **Retry of an answered message.** When a message is retried and the thread already ends with the model's answer to it (the reply could not be stored), the runner returns that answer without calling the model again.
 -   **Travel state saved by an older release.** The `travel` value is validated when a run loads the thread and again in `getTravel`, because reading a checkpoint does not apply the state schema. A snapshot that no longer matches the contract (for example, saved before `cabin` existed) is dropped as if no search had run, instead of failing every later run in that thread or reaching the Web UI through the travel endpoint. The messages are kept, so the model can search again.
 -   **Restarted text.** LangGraph gives the chunks of one model call one message ID. When a token belongs to another call than the token before it (after a search, a retry or the fallback), the runner marks it `restart`, and the client drops the text shown so far. A failed attempt's partial text is therefore never joined to the answer that replaces it.
+-   **Cancel.** The run's `signal` is passed to `agent.stream`, which rejects within milliseconds of an abort, also when a tool is running, and writes nothing afterwards. Tools get the same signal as `runtime.signal`. A cancel is carried as the abort reason, a `RunCancelledError`, so every layer can tell it from a failure: it is not logged as a tool failure and not shown as an error.
+-   **A cancelled turn is taken back.** `run` reads the thread before it starts. When the signal is aborted, it reads the thread again, removes every message that was not there before (`RemoveMessage`), puts the previous `travel` back (`null` when there was none) and rejects with the abort reason. The update is written with `agent.graph.updateState(config, { messages, travel }, "model_request")`. The next model call therefore sees neither the cancelled message nor a search it ran, and the flight cards show the search before it. Only messages the run added are removed: an older unanswered message that is being retried stays. If the rollback itself fails, it is logged (`cancelled_turn_rollback_failed`) and the cancel still completes.
+-   **Thread left with an unanswered tool call.** A run that died during a tool (a timeout, a crash, a failed rollback) leaves an AI message with a tool call and no result, which the model would reject. The next run puts a `RemoveMessage` for it in front of the new user message.
 
 ### 4.7 PostgreSQL checkpointer
 
@@ -459,7 +521,13 @@ Each conversation has a stable, server-generated `thread_id`, passed to every Ag
 ``` ts
 await agent.stream(
   { messages: [new HumanMessage({ contentBlocks: [{ type: "text", text }], id: userMessageId })] },
-  { configurable: { thread_id: conversation.threadId }, timeout: env.LLM_TIMEOUT_MS }
+  {
+    configurable: { thread_id: conversation.threadId },
+    context: { flightCards, trace },
+    timeout: env.LLM_TIMEOUT_MS,
+    signal, // aborted by a cancel, see 4.6
+    streamMode: ["messages", "tools", "updates", "custom"],
+  }
 );
 ```
 
@@ -471,7 +539,7 @@ Only the new user message is sent. The checkpointer restores the rest of the thr
 |---|---|---|
 | Holds | Thread messages, tool calls and results, the `travel` value, execution checkpoints | `conversations`, `messages`, `processed_telegram_updates` |
 | Purpose | Let the Agent continue a thread and keep the travel context | Ownership, the transcript shown in the Web UI, webhook idempotency |
-| Written by | The Agent runtime | The Conversation Service and the Telegram adapter |
+| Written by | The Agent runtime; the runner when it takes a cancelled turn back (4.6) | The Conversation Service and the Telegram adapter |
 | Read by | The Agent runtime; the backend reads `travel` through `agent.graph.getState` | REST endpoints |
 
 The same information is not stored twice on purpose: the transcript text lives in `messages`, the travel context lives in Agent state.
@@ -489,15 +557,31 @@ id          uuid PK                    id               uuid PK
 owner_id    text        1 ───── N      conversation_id  uuid FK -> conversations.id (cascade)
 channel     text  web|telegram         role             text  user|assistant
 thread_id   uuid UNIQUE                content          text
-created_at  timestamptz                status           text  pending|completed|failed
+created_at  timestamptz                status           text  pending|completed|failed|cancelled
 updated_at  timestamptz                created_at       timestamptz
 
 processed_telegram_updates             LangGraph checkpoint tables (owned by PostgresSaver)
 --------------------------             ----------------------------------------------------
-update_id   bigint PK                  checkpoints, checkpoint_blobs, checkpoint_writes,
-status      text                       checkpoint_migrations
-created_at  timestamptz                keyed by thread_id; no foreign key to application tables
+update_id         bigint PK            checkpoints, checkpoint_blobs, checkpoint_writes,
+status            text  processing|    checkpoint_migrations
+                  completed|retrying|  keyed by thread_id; no foreign key to application tables
+                  failed
+created_at        timestamptz
+chat_id           bigint
+reply_message_id  uuid FK -> messages.id (set null)
+delivered_chunks  int
+attempts          int
+next_attempt_at   timestamptz
+last_error        text  category only
 ```
+
+The schema is three migrations in `db/migrations/index.ts`, applied in order at startup and recorded in `schema_migrations`. Every statement is idempotent, so a migration interrupted halfway can run again.
+
+| Migration | Adds |
+|---|---|
+| `001_init` | The three tables, their indexes and constraints |
+| `002_telegram_delivery_retry` | The delivery columns of `processed_telegram_updates` and its `retrying` status (9.3) |
+| `003_message_cancelled` | `cancelled` as a `messages.status` value (section 8) |
 
 ### 5.1 `conversations`
 
@@ -520,18 +604,24 @@ A Web owner can have many conversations. A Telegram owner has exactly one, becau
 | `conversation_id` | UUID, FK | Owning conversation |
 | `role` | text | `user` or `assistant` |
 | `content` | text | Displayable message content |
-| `status` | text | `pending`, `completed` or `failed` |
+| `status` | text | `pending`, `completed`, `failed` or `cancelled`. Assistant messages are always `completed`; the other values describe a user message's run |
 | `created_at` | timestamptz | Creation time |
 
 ### 5.3 `processed_telegram_updates`
 
 | Column | Type | Purpose |
 |---|---|---|
-| `update_id` | bigint, PK | Telegram update idempotency key |
-| `status` | text | `processing`, `completed` or `failed` |
+| `update_id` | bigint, PK | Telegram update idempotency key. Messages and button presses share it |
+| `status` | text | `processing`, `completed`, `retrying` (a stored reply is due to be sent again) or `failed` |
 | `created_at` | timestamptz | First received time |
+| `chat_id` | bigint | Where a later delivery goes |
+| `reply_message_id` | UUID, FK | The stored reply to send again; its text stays in `messages` |
+| `delivered_chunks` | int | Chunks of the reply Telegram already accepted |
+| `attempts` | int | Later delivery attempts made |
+| `next_attempt_at` | timestamptz | When the next attempt is due |
+| `last_error` | text | A category, never content |
 
-This is an operational table, not a domain entity. It keeps duplicate webhook deliveries harmless across restarts.
+This is an operational table, not a domain entity. It keeps duplicate webhook deliveries harmless across restarts and holds what a later delivery attempt needs (9.3).
 
 ### 5.4 Indexes and constraints
 
@@ -547,7 +637,8 @@ This is an operational table, not a domain entity. It keeps duplicate webhook de
 -   **LangGraph checkpointer:** Agent state needed to continue a thread, including the `travel` value.
 -   Persist the inbound user message before starting the Agent, and the assistant message after a successful run. The reply is inserted and its user message is marked `completed` in one SQL statement, so a stored reply never sits next to an unanswered message. A `completed` message is final: a failure reported afterwards does not change it.
 -   If a run fails, mark the user message `failed` and let the user retry.
--   Retrying never creates a second user message. On Web the user message's `id` is the `clientRequestId`, so sending the same request again finds the existing row: `failed` is run again, and so is `pending` (a run that died without recording its failure; a request that is still queued or running answers `in_progress` before the row is read, see section 6), `completed` answers `completed` without a run, and an ID that belongs to another conversation is rejected. The same ID is used as the LangGraph human-message ID, so a retry replaces that message in thread state instead of appending a copy.
+-   If the user cancels a run, mark the user message `cancelled`. No assistant message is stored for it.
+-   Retrying never creates a second user message. On Web the user message's `id` is the `clientRequestId`, so sending the same request again finds the existing row: `failed` and `cancelled` are run again, and so is `pending` (a run that died without recording its failure; a request that is still queued or running answers `in_progress` before the row is read, see section 6), `completed` answers `completed` without a run, and an ID that belongs to another conversation is rejected. The same ID is used as the LangGraph human-message ID, so a retry replaces that message in thread state instead of appending a copy.
 -   A retried message takes the current time as its `created_at`, so it moves to the end of the transcript. Every completed user message is therefore immediately followed by its own reply, which is how a repeated request finds the stored reply without an extra column.
 
 The application tables and the checkpointer are not one atomic transaction. A partial run is visible (`failed`) and recoverable (retry). A retry stores an answer exactly once: if the reply was not stored, the runner returns the answer the thread already holds (4.6) and it is stored now; if it was stored, the request finds the message `completed` and returns the stored reply.
@@ -569,16 +660,40 @@ type IncomingMessage = {
   trace?: Record<string, unknown>; // the adapter's log identifiers (request ID, update ID), never content
 };
 
-async function processMessage(input: IncomingMessage, onEvent?: (e: AgentEvent) => void) {
+type ProcessResult =
+  | { status: "completed"; messageId: string; content: string }
+  | { status: "failed"; error: { code; message; retryable } }
+  | { status: "cancelled"; runId: string };
+
+async function processMessage(
+  input: IncomingMessage,
+  onEvent?: (e: AgentEvent) => void,                  // progress, as it happens
+  onResult?: (r: ProcessResult) => Promise<void>,     // the outcome, presented inside the lock
+): Promise<ProcessResult> {
   // 1. Load the conversation and validate ownership.
-  // 2. Persist the user message as pending (or resolve a retry, see 5.5).
-  // 3. Run the Agent with the conversation's thread_id, one run at a time per conversation.
-  // 4. Persist the completed assistant message.
-  // 5. Emit normalized events and return the result.
+  // 2. Take the conversation's lock, then persist the user message as pending (or resolve a retry, see 5.5).
+  // 3. Register the run, emit agent_started and the first progress phase.
+  // 4. Run the Agent with the conversation's thread_id and the run's abort signal.
+  // 5. Fix the outcome: cancelled, completed (persist the assistant message) or failed.
+  // 6. Emit the terminal event, present the result, release the lock.
 }
+
+type CancelResult = { status: "cancelled"; runId: string } | { status: "not_active" };
+
+async function cancelRun(ownerId: string, conversationId: string, runId?: string): Promise<CancelResult>;
 ```
 
-It also exposes: create a Web conversation, get or create the Telegram conversation for an owner, list a conversation's messages, and `getTravel` (the current `TravelSnapshot` from Agent state).
+It also exposes: create a Web conversation, get or create the Telegram conversation for an owner, `getOwned`, list a conversation's messages, and `getTravel` (the current `TravelSnapshot` from Agent state).
+
+**Run registry and cancel.** Each run gets a `runId` and an entry in `activeRuns`, keyed by conversation: `{ runId, controller, cancelRequested, settled }`. One entry per conversation is enough, because the lock allows one run at a time.
+
+-   `cancelRun` checks ownership first. No entry, another `runId`, or a run that is already `settled` answers `not_active`. Otherwise it sets `cancelRequested`, aborts the controller once with a `RunCancelledError`, and returns `cancelled` without waiting. Without a `runId` it cancels the conversation's active run (Telegram's `/cancel`).
+-   **The decision point.** The outcome of a run is fixed synchronously, with no `await` before the flag is set, both after the run returns and when it throws: if `cancelRequested` is set the run is cancelled, otherwise `settled` is set and the reply (or the failure) goes on. A cancel therefore either wins before the outcome is fixed or is refused after it. An acknowledged cancel is never followed by `completed` or `error`.
+-   Once `cancelRequested` is set, the run's events are dropped. Nothing of a cancelled run reaches the channel but `cancelled` itself.
+-   The cancelled path marks the user message `cancelled`, logs `agent_run_cancelled`, emits `cancelled` once and returns `{ status: "cancelled", runId }`. No assistant message is stored. The runner has already taken the turn back out of the thread (4.6).
+-   Only `cancelRun` aborts a run. A channel that goes away (a closed browser tab) does not.
+
+**Progress phases.** The service derives one `progress` event stream for every channel, so both show the same phases: `thinking` after `agent_started`, `searching_flights` after a `tool_started`, `preparing_results` after a `tool_completed`. A phase is sent only when it changes.
 
 Rules:
 
@@ -588,6 +703,8 @@ Rules:
 -   Serialize messages per conversation with a process-local lock. The lock is taken before the user message is persisted and covers the insert, the Agent run, the assistant message and the status update, so two concurrent messages are stored as User 1, Assistant 1, User 2, Assistant 2. Different conversations run concurrently.
 -   A request whose `messageId` is already queued or running in this process answers `in_progress` immediately, without a write or a run. The error is retryable: once the run has finished, the same request returns the stored reply.
 -   Agent failures are returned as a failed result with a safe message; they are not thrown at the adapters.
+-   A cancel touches one run only. The next queued message of the same conversation runs normally, and other conversations are not affected.
+-   The lock, the set of in-flight message IDs and `activeRuns` are process-local, which is correct for the single instance this service runs as (9.5).
 
 ------------------------------------------------------------------------
 
@@ -601,6 +718,7 @@ Rules:
 | `GET` | `/api/conversations/:id/messages` | Load the transcript |
 | `POST` | `/api/conversations/:id/messages` | Send a message and receive Agent events |
 | `GET` | `/api/conversations/:id/travel` | Current travel context and latest flight results |
+| `POST` | `/api/conversations/:id/runs/:runId/cancel` | Cancel one running run |
 | `GET` | `/healthz` | Health check, including a database ping |
 
 The Web owner is an anonymous session in a signed, HttpOnly cookie. No login is required.
@@ -608,19 +726,33 @@ The Web owner is an anonymous session in a signed, HttpOnly cookie. No login is 
 `POST .../messages` takes `{ content, clientRequestId }` and returns `text/event-stream` (Hono `streamSSE`). LangGraph events are normalized into an application-owned contract:
 
 ``` ts
+type RunPhase = "thinking" | "searching_flights" | "preparing_results";
+
 type AgentEvent =
   | { type: "agent_started"; runId: string }
+  | { type: "progress"; phase: RunPhase }
   | { type: "tool_started"; tool: string }
   | { type: "tool_completed"; tool: string }
   | { type: "flight_results"; travel: TravelSnapshot }
   | { type: "token"; delta: string; restart?: true }
   | { type: "completed"; messageId: string; content: string }
-  | { type: "error"; code: "llm_unavailable" | "agent_error" | "in_progress"; message: string; retryable: boolean };
+  | { type: "error"; code: "llm_unavailable" | "agent_error" | "in_progress"; message: string; retryable: boolean }
+  | { type: "cancelled"; runId: string };
 ```
+
+The contract lives in `shared/src/contract.ts` and is the same for both channels. Exactly one terminal event ends a message: `completed`, `error` or `cancelled`. A run with a search emits, in order: `agent_started`, `progress thinking`, `tool_started`, `progress searching_flights`, `flight_results`, `tool_completed`, `progress preparing_results`, `token` (one or more), `completed`.
 
 `token.restart` means the answer was started again (a retry or the fallback model): the client drops the text it has shown so far and continues from this token.
 
 `GET .../travel` returns `{ travel: TravelSnapshot | null }`. It is `null` until the first search.
+
+`POST .../runs/:runId/cancel` takes no body and only acknowledges the request. The message's own event stream then ends with `cancelled`.
+
+| Answer | Meaning |
+|---|---|
+| `200 { "status": "cancelled", "runId": "…" }` | The run was active and is now aborted. Repeating the request while the run winds down returns the same body |
+| `200 { "status": "not_active" }` | The run finished, its outcome was already fixed (section 6), or the run ID is unknown. Not an error: cancelling a finished run is a normal race |
+| `404 { "error": { "code": "not_found", … } }` | The conversation does not belong to this session |
 
 Errors before the stream opens are JSON `{ error: { code, message } }`: `invalid_request` (400), `not_found` (404, also for an ID that is not a UUID), `rate_limited` (429), `service_unavailable` (503).
 
@@ -637,13 +769,17 @@ Use `grammy` and Telegram's actual Bot API.
 -   Private Direct Messages only. A group message gets one clear reply and no Agent run.
 -   Non-text messages get a short reply that only text is supported.
 -   Owner is `telegram:<sender id>`; the conversation is found or created by owner.
--   Use Telegram's `update_id` as the idempotency key.
+-   Use Telegram's `update_id` as the idempotency key, for messages and for button presses.
 -   Acknowledge the webhook quickly and run the Agent in the background, so Telegram does not time out and redeliver.
 -   Call the same `ConversationService` used by Web.
 -   Show the typing action while the Agent runs and stream the reply so far into a `sendMessageDraft` preview, then deliver the final text with `sendMessage`, split at Telegram's 4096-character limit.
+-   Show a run that takes longer than about a second as one status message with a Cancel button, edited as the phase changes and removed when the reply is due (section 8).
+-   After a reply whose run searched and found flights, send the flights as one more message: a numbered list with inline buttons (7.5).
+-   Two commands are answered without the Agent: `/start` (a greeting) and `/cancel` (cancels the user's running run, or answers "Nothing to cancel.").
+-   The webhook is registered with `allowed_updates: ["message", "callback_query"]`, so button presses arrive. Any other update type is recorded as `completed` and gets no reply.
 -   Do not start grammY long polling in webhook mode.
 
-The webhook handler stays thin: validate, deduplicate, normalize, delegate.
+The webhook handler stays thin: validate, deduplicate, normalize, delegate. How flights and buttons look is a pure module, `channels/telegram.render.ts`, which needs no bot and no network.
 
 ### 7.3 The adapter contract
 
@@ -668,9 +804,9 @@ handleMessage(adapter, { service, logger }, request);
 
 | | Web | Telegram |
 |---|---|---|
-| `toIncoming` | Session owner, validated body, `clientRequestId` as the message ID | `telegram:<sender id>`, the user's one conversation, a new message ID |
-| `present` | Writes each event to the SSE stream in order | Starts the typing indicator; streams `token` events into one draft preview |
-| `finish` | Waits for the last write | Stops typing and drafts, waits for the draft in flight, sends the reply or the error text within the delivery deadline, records the update |
+| `toIncoming` | Session owner, validated body, `clientRequestId` as the message ID, `flightCards: true` | `telegram:<sender id>`, the user's one conversation, a new message ID, `flightCards: true` |
+| `present` | Writes each event to the SSE stream in order. A write to a closed connection is ignored | Starts the typing indicator; streams `token` events into one draft preview; shows and edits the status message from `agent_started` and `progress`; keeps the run's latest `flight_results` |
+| `finish` | Waits for the last write | Stops typing, drafts and the status timer and waits for the calls in flight. `cancelled`: edits the status message to "Cancelled." (or sends it), records the update, sends no reply. Otherwise: removes the status message, sends the reply or the error text within the delivery deadline, records the update, then sends the flight list when the reply was delivered and the search found flights |
 
 `handleMessage` calls `present`, `toIncoming` and `ConversationService.processMessage`, which calls `finish` inside the conversation lock: the next message of the same conversation starts only after the previous reply was presented, so one conversation's replies (and a later reply's drafts) arrive in order. The service never waits longer than `resultTimeoutMs` (default 90 seconds) for `finish`, and a `finish` that throws is logged (`reply_presentation_failed`); either way the lock is released. It attaches the adapter's `logFields` to the message as `trace`, so the run's log lines carry the request ID (Web) or the update ID (Telegram). If any step throws, it logs `channel_message_failed`, reports the fixed `agent_error` message and finishes with a failed result.
 
@@ -692,6 +828,47 @@ Each adapter uses a library for the parts that are not specific to this product:
 
 The same Agent serves both, and the threads stay isolated. The same person on Web and on Telegram has two separate conversations; linking them is optional in the assignment and out of scope.
 
+### 7.5 Telegram interactions --- flight list and buttons
+
+The flights of a search are sent as one plain-text message after the reply, rendered by the adapter from the `TravelSnapshot` (no `parse_mode`, so nothing needs escaping):
+
+``` text
+Tel Aviv → London
+Outbound · Mon 7 Dec
+1. El Al LY315 · 08:10–11:40 · 5h 30m · Direct · $420
+2. British Airways BA164 · 16:25–19:50 · 5h 25m · Direct · $480
+
+Tap a number for details.
+```
+
+A flight with a connection reads `1 stop (IST)`, an arrival on a later day gets ` +1` after the time, and a fare without a checked bag ends with `· no checked bag`. Options are numbered on from outbound to return. The keyboard has one row of number buttons per direction and, when the search holds two or more options, a "Compare options" row. A number opens that flight's details in the same message (route, departure, arrival, duration, layovers, aircraft, checked bag, price), with "Back to results" and "Compare options". No list is sent for `no_results` or `unsupported_route`, or when the run did not search.
+
+A button carries references, never state, so it still works after a restart. The data is built and parsed only in `telegram.render.ts` and stays within Telegram's 64 bytes:
+
+| Data | Action | Handling |
+|---|---|---|
+| `d:<key>:<flightId>` | Flight details | Edit the message in place to the details view |
+| `l:<key>` | Back to results | Edit the message back to the list |
+| `c:<key>` | Compare options | Run an Agent turn through `handleMessage` with a fixed comparison request, as if the user had typed it |
+| `x:<runId>` | Cancel | `cancelRun(ownerId, conversationId, runId)` |
+
+`key` names one search: `Date.parse(travel.searchedAt).toString(36)`. `flightId` is `FlightOption.id`.
+
+Rules of the `callback_query` handler:
+
+-   The user is whoever pressed the button (`telegram:<sender id>`), never anything in the data. Private chats only.
+-   The press is handled in the background, like a message, so the webhook is acknowledged at once. A redelivered press is dropped by the `update_id` claim.
+-   Every press is answered with `answerCallbackQuery` and its update is recorded. Only Compare runs the Agent.
+-   Data this release did not encode: "This button no longer works."
+-   A button of an older search (the key differs from the chat's current search, or nothing was searched): "These results are out of date. Ask me to search again." The keyboard is left alone: if the newer search's run is cancelled, that search is taken back and the older list is valid again.
+-   A flight ID that is not in the current search: "That flight is no longer available."
+-   A second tap on the same button makes Telegram answer "message is not modified"; that is ignored.
+-   Compare while a comparison of the same search is running: "Already comparing…", and no second run.
+-   Cancel: `cancelled` answers "Cancelling…" and the run's status message then reads "Cancelled."; `not_active` answers "Nothing to cancel." and removes the button. Pressing another user's Cancel button reaches only the presser's own conversation, so it answers "Nothing to cancel.".
+-   A failure is logged as `telegram_callback_failed`, answered with "Something went wrong. Please try again." and its update is marked `failed`.
+
+Text stays a full fallback: the list and the details are complete without buttons, the list is sent again without a keyboard if Telegram rejects the markup, and "compare them" or "details on option 2" typed as text is answered by the Agent.
+
 ------------------------------------------------------------------------
 
 ## 8. Streaming behavior
@@ -700,18 +877,41 @@ Streaming is an enhancement on top of a working basic flow, not a prerequisite f
 
 ### Basic flow
 
-The message endpoint is an event stream from its first version. It emits `agent_started`, then a terminal `completed` (with the full reply) or `error`. This is enough for a complete Web experience.
+The message endpoint is an event stream from its first version. It emits `agent_started`, then one terminal event: `completed` (with the full reply), `error`, or `cancelled` when the user stopped the run. This is enough for a complete Web experience.
 
 ### Progressive events
 
 Added afterwards without changing the contract:
 
 1.  LangGraph streams model and tool events (stream modes `messages`, `tools`, `updates`, `custom`).
-2.  The backend maps them to `token`, `tool_started`, `tool_completed` and `flight_results`.
-3.  React renders the reply incrementally and shows the flight cards as soon as the search returns.
-4.  The backend persists the final assistant message, emits `completed` and closes the stream.
+2.  The runner maps them to `token`, `tool_started`, `tool_completed` and `flight_results`.
+3.  The Conversation Service adds `progress` events with the run's phase: `thinking`, `searching_flights`, `preparing_results` (section 6). A phase names what the assistant is doing, never what it is reasoning.
+4.  React renders the reply incrementally, shows the phase as one status line and shows the flight cards as soon as the search returns.
+5.  The backend persists the final assistant message, emits `completed` and closes the stream.
 
 If a stream fails after headers were sent, emit a safe `error` event; an HTTP status can no longer replace the response. A client that disconnects does not cancel the run: the reply is still persisted and appears in the transcript.
+
+### Cancellation
+
+Cancelling is an explicit request for one run, identified by the `runId` that `agent_started` carried. It is a different path from a disconnect, which changes nothing about the run.
+
+``` text
+queued ──lock──▶ running ──reply returned, not cancelled──▶ settled ──stored──▶ completed
+                    │                                        (cancel here: not_active)
+                    ├── cancelRun ──▶ cancelling ── run unwinds ──▶ cancelled
+                    └── error, not cancelled ──▶ settled ──────────▶ failed
+```
+
+| Step | What happens |
+|---|---|
+| Request | Web: `POST …/runs/:runId/cancel`. Telegram: the Cancel button of the status message (`x:<runId>`) or `/cancel` |
+| Service | `cancelRun` aborts the run's controller with a `RunCancelledError` and returns at once (section 6) |
+| Runner | `agent.stream` rejects, during a model call or a tool call alike. The turn is taken back out of the thread and the previous search is restored (4.6) |
+| Tool | `search_flights` checks the signal before it writes results, so a cancelled run shows none |
+| Outcome | The user message is `cancelled`, no assistant message is stored, and the one terminal event is `cancelled` |
+| Channel | Web: the message is marked "Cancelled" and the composer is free. Telegram: the status message reads "Cancelled." and no reply is sent |
+
+Guarantees: an acknowledged cancel is never followed by a stored or delivered reply, a token or a second terminal event; repeating a cancel is harmless; a cancel that comes after the outcome is fixed answers `not_active` and the reply (or the error) arrives as usual; a request that is still queued, or whose run has not started, cannot be cancelled yet.
 
 ### Telegram
 
@@ -725,6 +925,14 @@ Telegram is not an SSE client. Send the typing indicator while the Agent runs, s
 -   `finish` stops the timers, aborts the request in flight and waits for it to settle before the final message, so no draft arrives during or after the reply.
 -   The first failed draft is logged (`telegram_draft_failed`) and ends drafts for that reply. The agent run, the final reply and the update status are unaffected.
 
+The status message shows the run's phase and carries the Cancel button:
+
+-   It is sent once the run has taken `statusDelayMs` (default 1200 ms), with the current phase label ("Thinking…", "Searching flights…", "Preparing your results…") and a Cancel button for that run. A run that ends sooner gets no status message.
+-   A later phase edits the same message. Status calls go one at a time and only when the label changed.
+-   Each status call has its own deadline (`statusTimeoutMs`, default 5000 ms) and is never retried, so a rate limit cannot hold the reply. The calls do not use the signal that stops drafts, so the message can still be removed after the drafts were aborted.
+-   When the run completes or fails, the message is deleted before the reply is sent; if Telegram refuses the delete, its Cancel button is removed instead. When the run is cancelled, the message is edited to "Cancelled." without a button; if no status message was shown, or the edit fails, "Cancelled." is sent as a message.
+-   A status send that fails is not repeated for that run: it may have arrived, and a second one could show two status messages. A failure is logged (`telegram_status_failed`) and never affects the reply.
+
 ------------------------------------------------------------------------
 
 ## 9. Reliability, retries, fallback and scaling
@@ -735,7 +943,7 @@ Three different things can be retried, and they are kept separate:
 |---|---|---|---|
 | LLM request | 408, 429, 5xx, network errors | `LLM_MAX_RETRIES` (default 2), exponential backoff with jitter, honors `Retry-After` | Invalid requests, authentication failures, other permanent 4xx |
 | Tool | Nothing for the in-memory dataset | This is where a real provider's transient retry would go | Errors caused by the model's arguments |
-| Telegram delivery | A `sendMessage` that Telegram answered with 429 or 5xx | Two more attempts; waits Telegram's `retry_after` up to 30 seconds; the whole delivery within `deliveryTimeoutMs` (60 seconds) | Running the Agent again; a request that got no answer; typing actions and drafts |
+| Telegram delivery | A `sendMessage` that Telegram answered with 429 or 5xx | Two more attempts; waits Telegram's `retry_after` up to 30 seconds; the whole delivery within `deliveryTimeoutMs` (60 seconds) | Running the Agent again; a request that got no answer; typing actions, drafts, the status message and button answers |
 
 ### 9.1 LLM failures
 
@@ -765,6 +973,8 @@ Three different things can be retried, and they are kept separate:
 -   The whole delivery, rate-limit waits included, has a deadline (`deliveryTimeoutMs`, 60 seconds), so one chat's failure cannot hold its conversation for long.
 -   An update is marked `completed` only after every chunk of the reply was sent. A failed delivery is logged with the update ID (`telegram_delivery_failed`, with a `reason` category, and `deliveryTimeoutMs` when the deadline passed). The stored reply is kept and the Agent is not rerun.
 -   Incoming `update_id` values are deduplicated so a redelivered update never triggers a second run.
+-   Interface courtesies are never retried: `sendChatAction`, `sendMessageDraft`, `answerCallbackQuery`, `editMessageText`, `editMessageReplyMarkup` and `deleteMessage`. A rate limit ends them at once instead of spending the chat's budget, which the reply needs.
+-   The flight list is sent once, after its reply was delivered. If Telegram rejects the keyboard (400), the same text is sent without it. Any other failure is logged (`telegram_flight_list_failed`) and not retried, because the list may have arrived; it never changes the update's status. A reply that is delivered later is followed by the chat's current flight list, when that search is not older than the message.
 
 **Later delivery.** Telegram does not redeliver an update the webhook already acknowledged, so the application sends a stored reply again itself, without the Agent:
 
@@ -794,11 +1004,13 @@ Three different things can be retried, and they are kept separate:
 
 **MVP:** one long-running Node service, one PostgreSQL database, one small connection pool, sequential runs within a conversation, concurrent runs across conversations, no Redis and no distributed queue.
 
-**Beyond one instance:** replace the process-local conversation lock with PostgreSQL-backed coordination or a durable queue, keep Telegram deduplication in PostgreSQL, add per-user and provider rate limits, and consider a worker only when runs become long-running. Do not scale horizontally before concurrency and idempotency are tested.
+**Beyond one instance:** the conversation lock, the set of in-flight message IDs, the run registry used by Cancel and the "already comparing" set are process-local. With a second instance a cancel could reach a process that does not hold the run and would answer `not_active`. Replace them with PostgreSQL-backed coordination or a durable queue, keep Telegram deduplication in PostgreSQL, add per-user and provider rate limits, and consider a worker only when runs become long-running. Do not scale horizontally before concurrency and idempotency are tested. The options are compared in `docs/04-next-decisions.md`.
 
 ### 9.6 Logging
 
-Log structured metadata: `requestId`, `runId`, `conversationId`, `channel`; run duration and outcome; tool name, duration and outcome; Telegram update ID and delivery status. The run's lines (`agent_run_completed`, `agent_run_failed`, `tool_completed`) carry the adapter's identifiers too: the request ID on Web, the update ID on Telegram.
+Log structured metadata: `requestId`, `runId`, `conversationId`, `channel`; run duration and outcome; tool name, duration and outcome; Telegram update ID and delivery status. The run's lines (`agent_run_completed`, `agent_run_failed`, `agent_run_cancelled`, `tool_completed`) carry the adapter's identifiers too: the request ID on Web, the update ID on Telegram.
+
+A cancel is logged as `agent_run_cancelled` (info), not as a failure. If the cancelled turn could not be taken back out of the thread, `cancelled_turn_rollback_failed` (error) is written and the cancel still completes.
 
 When a call of the main model fails and the fallback model takes over, this line is written:
 
@@ -813,6 +1025,8 @@ It is followed by one outcome with the same fields: `model_fallback_succeeded` (
 
 Telegram delivery lines carry the update ID and a `reason` category: `telegram_delivery_failed` (error), `telegram_delivery_retry_scheduled` (warn), `telegram_delivery_retried` (info), `telegram_delivery_abandoned` (error, with `attempts`).
 
+Telegram interaction lines carry the update ID: `telegram_status_failed` (warn, a status message call), `telegram_flight_list_failed` (error), `telegram_callback_failed` (error, a button press) and `telegram_callback_answer_failed` (warn).
+
 Never log API keys, session cookies or message content.
 
 ------------------------------------------------------------------------
@@ -826,10 +1040,11 @@ backend/src/
 ├── config/
 │   └── env.ts
 ├── channels/
-│   ├── adapter.ts
-│   ├── web.routes.ts
-│   ├── telegram.webhook.ts
-│   └── telegram.updates.ts
+│   ├── adapter.ts            # the contract both channels implement, and handleMessage
+│   ├── web.routes.ts         # REST, SSE and the cancel route
+│   ├── telegram.webhook.ts   # messages, button presses, status message, delivery
+│   ├── telegram.render.ts    # flight list and details text, keyboards, callback data
+│   └── telegram.updates.ts   # update deduplication and delivery state
 ├── conversations/
 │   ├── conversation.service.ts
 │   ├── conversation.repository.ts
@@ -845,7 +1060,9 @@ backend/src/
 │       └── sampleFlights.ts
 ├── db/
 │   ├── pool.ts
+│   ├── migrate.ts
 │   └── migrations/
+│       └── index.ts
 ├── middleware/
 │   └── web-session.ts
 └── observability/
@@ -866,6 +1083,11 @@ Focused tests, all runnable without a network (PGlite for the database, a script
 6.  **Duplicate Telegram update:** the same `update_id` triggers exactly one Agent run.
 7.  **Web streaming:** the stream emits progress and ends with `completed` or `error`.
 8.  **Telegram delivery failure:** a failed send is retried and never reruns the Agent.
+9.  **Progress:** the service reports thinking, searching and preparing in order, each once, and the Web stream carries them between the run's events.
+10. **Cancellation:** a run is cancelled during a model call and during a search; no event follows the cancel but `cancelled`; nothing is stored when the run answers late; a repeated cancel answers the same; a cancel after the outcome is fixed is refused; another conversation's run cannot be cancelled; the next queued message still runs; the cancelled turn and its search are gone from the thread.
+11. **Disconnect:** a browser that disconnects mid-run does not cancel it, and the reply is stored.
+
+Not covered by a test yet: the Telegram flight list, status message, button presses and `/cancel`, and the rendering module. One existing Telegram test still asserts the earlier behavior (`flightCards` undefined) and fails. See `docs/04-next-decisions.md`, decision 1.
 
 **Backend is complete when:** both adapters call the same Conversation Service; Agent state, including the travel context, persists in PostgreSQL; isolation and failure behavior are tested; the Web endpoint streams events; Telegram receives real replies through its API.
 

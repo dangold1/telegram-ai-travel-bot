@@ -21,6 +21,7 @@ The system is a small TypeScript monorepo with:
 -   One Gemini-powered Agent created with LangChain `createAgent`, running on LangGraph, with one tool: `search_flights`.
 -   One PostgreSQL database for the conversation transcript and the LangGraph checkpoints.
 -   SSE for Web responses and a Telegram webhook for messaging input.
+-   One run lifecycle for both channels: progress phases while the Agent works, and Cancel by run ID. Web shows a status line and a Cancel button; Telegram shows one edited status message, a flight list with inline buttons, and `/cancel`.
 
 It is a **single deployable backend service**, not a microservice system.
 
@@ -35,8 +36,8 @@ It is a **single deployable backend service**, not a microservice system.
 | Language | TypeScript 7 (ESM, `nodenext`) | One language across frontend and backend |
 | Runtime | Node.js 22.18 or later | One long-running process; runs the `shared` package's TypeScript sources directly |
 | Package manager | npm Workspaces | Simple monorepo |
-| Frontend | React + Vite | Lightweight Web chat |
-| Styling | Tailwind CSS + selective shadcn/ui | Fast UI implementation |
+| Frontend | React 19 + Vite 8 | Lightweight Web chat |
+| Styling | Tailwind CSS 4 | Utility classes in the components; no component library |
 | Backend | Hono 4 + `@hono/node-server` 2 | REST, SSE and webhook in one server |
 | Agent API | `langchain` 1.6 --- `createAgent` | Simple Agent interface |
 | Agent runtime | `@langchain/langgraph` 1.7 | State, execution loop, streaming |
@@ -56,7 +57,7 @@ It is a **single deployable backend service**, not a microservice system.
 | Hosting | Render Web Service | Deploy the Node application |
 | Source control | GitHub | Repository and review |
 
-These are the agreed versions. No manifest or lockfile exists yet; the lockfile created in roadmap Phase 1 pins them, and any later version change is made explicitly.
+These are the agreed versions. `package-lock.json` pins them, and any later version change is made explicitly.
 
 ### 2.1 Why this stack
 
@@ -85,30 +86,32 @@ These are the agreed versions. No manifest or lockfile exists yet; the lockfile 
 navan-travel-assistant/
 ├── frontend/
 │   ├── src/
-│   │   ├── components/
-│   │   ├── hooks/
-│   │   ├── api/
-│   │   ├── types/
-│   │   └── pages/
+│   │   ├── pages/          # ChatPage
+│   │   ├── components/     # header, summary, messages, flight cards, composer, error banner
+│   │   ├── hooks/          # useConversation, useChatStream, useTravel
+│   │   ├── api/            # client.ts (REST, SSE, cancel), sse.ts
+│   │   ├── lib/            # flight badges and formatting
+│   │   └── types/
 │   ├── index.html
 │   └── vite.config.ts
 ├── backend/
 │   ├── src/
-│   │   ├── app.ts
-│   │   ├── server.ts
-│   │   ├── config/
-│   │   ├── channels/
-│   │   ├── conversations/
-│   │   ├── agent/
-│   │   ├── db/
-│   │   ├── middleware/
-│   │   └── observability/
+│   │   ├── app.ts          # Hono app: /healthz, /api, /webhooks/telegram, static files
+│   │   ├── server.ts       # bootstrap: migrations, checkpointer, wiring, webhook registration
+│   │   ├── config/         # environment schema
+│   │   ├── channels/       # adapter contract, Web adapter, Telegram adapter, rendering and update state
+│   │   ├── conversations/  # Conversation Service and the two repositories
+│   │   ├── agent/          # agent runner, model, prompt, errors, checkpointer, tools/
+│   │   ├── db/             # pool, migration runner, migrations
+│   │   ├── middleware/     # Web session
+│   │   └── observability/  # JSON logger
 │   └── tests/
 ├── shared/
 │   └── src/
-│       ├── contract.ts
-│       └── time.ts
-├── docs/
+│       ├── contract.ts     # travel types, search schema, AgentEvent, RunPhase, MessageStatus
+│       └── time.ts         # all date and time handling
+├── docs/                   # 01 backend and agent, 02 frontend, 03 this document, 04 next decisions
+├── neon.ts                 # Neon CLI project configuration (tooling)
 ├── .env.example
 ├── .gitignore
 ├── package.json
@@ -119,8 +122,8 @@ navan-travel-assistant/
 ### 3.1 Application boundaries
 
 -   `frontend/` contains only Web presentation and API client code.
--   `backend/channels/` contains the Web and Telegram adapters.
--   `backend/conversations/` contains identity checks, conversation lifecycle and message persistence.
+-   `backend/channels/` contains the adapter contract (`adapter.ts`), the Web adapter (`web.routes.ts`) and the Telegram adapter (`telegram.webhook.ts`, with its pure rendering module `telegram.render.ts` and its update repository `telegram.updates.ts`).
+-   `backend/conversations/` contains identity checks, conversation lifecycle, message persistence, the per-conversation lock and the run registry behind Cancel.
 -   `backend/agent/` contains the Gemini configuration, the system prompt, the travel types, the `search_flights` tool with its sample data, and the checkpointer setup.
 -   `backend/db/` contains the PostgreSQL pool and the application migrations.
 -   Tests sit next to the workspace they test (`backend/tests/`, and component tests in `frontend/`).
@@ -139,19 +142,30 @@ navan-travel-assistant/
          │                                 │ HTTPS webhook
          ▼                                 ▼
    ┌───────────────┐              ┌──────────────────┐
-   │  Web Adapter  │              │ Telegram Adapter │
-   │  Hono REST+SSE│              │ grammY           │
+   │  Web Adapter  │              │ Telegram Adapter │  messages, button presses,
+   │  Hono REST+SSE│              │ grammY           │  status message, flight list
    └───────┬───────┘              └────────┬─────────┘
            └───────────────┬───────────────┘
                            ▼
                 ┌──────────────────────┐
-                │ Conversation Service │  ownership, transcript,
-                │                      │  one run per conversation
+                │   Adapter contract   │  one path for every message:
+                │   handleMessage      │  present → toIncoming → process → finish
+                └──────────┬───────────┘
+                           ▼
+                ┌──────────────────────┐  ownership, transcript,
+                │ Conversation Service │  one run per conversation,
+                │                      │  progress phases, cancelRun
                 └──────────┬───────────┘
                            ▼
                 ┌──────────────────────┐
-                │  Agent (createAgent  │  Gemini + search_flights
-                │  on LangGraph)       │  over local sample data
+                │     Agent runner     │  timeout, retry, fallback,
+                │                      │  rollback of a cancelled turn
+                └──────────┬───────────┘
+                           ▼
+                ┌──────────────────────┐
+                │  Agent graph         │  nodes: model_request (Gemini)
+                │  (createAgent on     │         tools (search_flights
+                │   LangGraph)         │         over local sample data)
                 └──────────┬───────────┘
                            ▼
         ┌─────────────────────────────────────────┐
@@ -173,25 +187,29 @@ Hono Web Adapter
   │ resolve session owner + validate request
   ▼
 Conversation Service
-  │ verify ownership + persist user message
+  │ verify ownership + persist user message + register the run
+  │ ── agent_started {runId}, progress thinking ──▶ SSE
   ▼
-Agent (LangGraph runtime, conversation thread_id)
+Agent (LangGraph runtime, conversation thread_id, abort signal)
   │
   ▼
-Gemini
+Gemini (node model_request)
   │ asks for a missing detail, or calls the tool
   ▼
-search_flights (sample data)
+search_flights (node tools, sample data)
   │ results + travel context written to Agent state
+  │ ── progress searching_flights, flight_results, progress preparing_results ──▶ SSE
   ▼
 Gemini final response
-  │
+  │ ── token … ──▶ SSE
   ▼
 PostgresSaver checkpoint + assistant message row
-  │
+  │ ── completed ──▶ SSE
   ▼
-Hono SSE → React Chat (reply, travel summary, flight cards)
+React Chat (status line, reply, travel summary, flight cards)
 ```
+
+While the run is active the chat shows a Cancel button. Cancelling is a second request, `POST /api/conversations/:id/runs/:runId/cancel` (4.6).
 
 ### 4.3 Telegram message
 
@@ -209,13 +227,23 @@ Conversation Service
   │ resolve Telegram owner + conversation
   ▼
 Same Agent, same tool
-  │ typing indicator while it runs
+  │ typing indicator, draft preview of the reply,
+  │ and after about a second one status message with a Cancel button,
+  │ edited per phase: Thinking… → Searching flights… → Preparing your results…
   ▼
 Persist result in PostgreSQL
   │
   ▼
-Telegram sendMessage (plain text)
+Status message deleted
+  │
+  ▼
+Telegram sendMessage (the reply, plain text)
+  │
+  ▼
+Telegram sendMessage (the flights: numbered list + inline keyboard), when the search found flights
 ```
+
+`/start` and `/cancel` are answered by the adapter without the Agent. A press of an inline button arrives as a `callback_query` update on the same webhook (4.7).
 
 ### 4.4 Conversation isolation
 
@@ -224,6 +252,84 @@ Telegram sendMessage (plain text)
 -   The backend resolves the thread from the authorized conversation record. A client-supplied `thread_id` is never trusted.
 -   Ownership is verified before reading the transcript, reading travel state or invoking the Agent.
 -   Web and Telegram conversations stay separate. Cross-channel linking and handoff are out of scope.
+-   A cancel is checked the same way: the run must belong to a conversation the caller owns. On Telegram the caller is whoever pressed the button, never anything in the button's data.
+
+### 4.5 Layers and components
+
+| Layer | Component | Files | Owns | Never does |
+|---|---|---|---|---|
+| Web client | React chat | `frontend/src/` | Rendering, the draft, reading the event stream, the Cancel request | Agent logic, model calls, identity |
+| Channel | Web adapter | `backend/src/channels/web.routes.ts`, `middleware/web-session.ts` | Session owner, body validation, rate limit, SSE writes, the cancel route | Prompts, tools, business rules |
+| Channel | Telegram adapter | `channels/telegram.webhook.ts`, `telegram.render.ts`, `telegram.updates.ts` | Secret check, update deduplication, typing, drafts, status message, flight list and buttons, delivery and its retries | Prompts, tools, business rules |
+| Contract | `handleMessage`, `ChannelAdapter`, `ReplyPresenter` | `channels/adapter.ts` | The single path of a message through any channel | Channel specifics |
+| Conversation | Conversation Service | `conversations/` | Ownership, transcript, safe retry, per-conversation lock, run registry, progress phases, `cancelRun` | Rendering |
+| Agent | Agent runner | `agent/agent.ts`, `errors.ts`, `prompt.ts`, `model.ts` | One run: stream mapping, timeout, retry, fallback, rollback of a cancelled turn | Ownership, transcript |
+| Agent | Graph and tool | `createAgent`; `agent/tools/` | Nodes `model_request` and `tools`; state `messages` and `travel`; `search_flights` over the sample data | Knowing the channel |
+| Shared | Contract and time | `shared/src/` | Event, travel and status types for both sides; all date handling | |
+| Data | PostgreSQL | `db/`, `agent/checkpointer.ts` | Application tables and LangGraph checkpoints | |
+
+Channel integrations at a glance:
+
+| | Web | Telegram |
+|---|---|---|
+| Transport in | `POST /api/conversations/:id/messages` | `POST /webhooks/telegram` (`message` and `callback_query` updates) |
+| Transport out | SSE on the same response | Bot API calls |
+| Identity | Anonymous signed session cookie: `web:<session id>` | Sender of the update: `telegram:<user id>` |
+| Conversations | Many per owner | One per owner (the private chat) |
+| Idempotency | `clientRequestId` is the user message ID | `update_id` claimed in PostgreSQL |
+| Progress | Status line with the phase label | One status message, edited per phase |
+| Reply text | Streamed tokens, then the stored reply | Draft preview, then `sendMessage` |
+| Flight results | Cards under the reply (`flight_results` event, travel endpoint) | A numbered list message with inline buttons |
+| Native actions | Cancel button | Details, Back, Compare and Cancel buttons; `/start`, `/cancel` |
+| Cancel | `POST …/runs/:runId/cancel` | Cancel button (`x:<runId>`) or `/cancel` |
+| Leaving | Closing the tab does not cancel the run | Not applicable |
+
+### 4.6 Run lifecycle and cancel
+
+``` text
+Web: Cancel button                    Telegram: Cancel button or /cancel
+  │ POST …/runs/:runId/cancel           │ callback_query x:<runId>  |  message "/cancel"
+  ▼                                     ▼
+Web Adapter (session owner)           Telegram Adapter (sender is the owner)
+  └──────────────────┬──────────────────┘
+                     ▼
+Conversation Service.cancelRun(ownerId, conversationId, runId?)
+  │ ownership check; run still active and not settled?
+  │   no  → not_active (the reply or the error arrives as usual)
+  │   yes → abort the run's signal, answer cancelled at once
+  ▼
+Agent runner
+  │ agent.stream rejects, in a model call or in a tool call
+  │ the turn is removed from the thread, the previous search restored
+  ▼
+Conversation Service
+  │ user message → cancelled; no assistant message; one cancelled event
+  ▼
+Web: message marked "Cancelled",      Telegram: status message edited to
+     composer free                              "Cancelled.", no reply sent
+```
+
+The outcome of a run is fixed at one synchronous point, so a cancel either wins before it or is refused after it. Details: document 01, sections 6 and 8.
+
+### 4.7 Telegram button press
+
+``` text
+Telegram user taps an inline button
+  │
+  ▼
+Telegram Bot API ── callback_query update ──▶ POST /webhooks/telegram
+  │ validate secret + deduplicate update_id + acknowledge
+  ▼
+Telegram Adapter: parse the button's data (d: details, l: list, c: compare, x: cancel)
+  │
+  ├─ unknown data ───────────────▶ answer "This button no longer works."
+  ├─ x:<runId> ──────────────────▶ cancelRun (4.6)
+  ├─ search key ≠ current search ▶ answer "These results are out of date. Ask me to search again."
+  ├─ d: / l: ────────────────────▶ read travel from Agent state, edit the message in place
+  └─ c: ─────────────────────────▶ a normal Agent turn through handleMessage (4.3)
+```
+
+A button carries a reference to a search and a flight, never the data itself, so it works after a restart and is checked against the chat's current search when pressed. Details: document 01, section 7.5.
 
 ------------------------------------------------------------------------
 
@@ -245,7 +351,7 @@ id          uuid PK                    id               uuid PK
 owner_id    text        1 ───── N      conversation_id  uuid FK -> conversations.id (cascade)
 channel     text  web|telegram         role             text  user|assistant
 thread_id   uuid UNIQUE                content          text
-created_at  timestamptz                status           text  pending|completed|failed
+created_at  timestamptz                status           text  pending|completed|failed|cancelled
 updated_at  timestamptz                created_at       timestamptz
 
 processed_telegram_updates             LangGraph checkpoint tables (owned by PostgresSaver)
@@ -270,7 +376,9 @@ Rules:
 -   The Web UI reads the transcript from `messages`.
 -   LangGraph restores the Agent state through `PostgresSaver`, using the conversation's `thread_id`.
 -   Only the new user message is sent to the Agent; the transcript is never replayed into it.
--   `PostgresSaver.setup()` and the application migrations run once at startup, not per request.
+-   `PostgresSaver.setup()` and the application migrations run once at startup, not per request. The migrations are `001_init`, `002_telegram_delivery_retry` and `003_message_cancelled`, recorded in `schema_migrations`.
+-   A cancelled run leaves a `cancelled` user message and no assistant message; its turn, and a search it ran, are removed from the checkpointed thread.
+-   No run state is stored: the registry of active runs lives in the process (section 9).
 -   No separate memory service or custom memory infrastructure.
 
 Trade-offs:
@@ -317,6 +425,10 @@ SESSION_SECRET=
 # Reliability
 LLM_TIMEOUT_MS=30000
 LLM_MAX_RETRIES=2
+
+# Tooling, not read by the app
+TELEGRAM_BOT_URL=
+RENDER_API_KEY=
 ```
 
 Rules:
@@ -325,7 +437,7 @@ Rules:
 -   No secret is prefixed with `VITE_`; Vite exposes those to the browser.
 -   Required variables are validated at backend startup with Zod. Startup fails with the names of the missing variables.
 -   `TELEGRAM_WEBHOOK_SECRET` uses only letters, digits, `_` and `-`, as Telegram requires.
--   `TELEGRAM_WEBHOOK_URL` is optional. When set, the server registers the webhook at startup.
+-   `TELEGRAM_WEBHOOK_URL` is optional. When set, the server registers the webhook at startup, for `message` and `callback_query` updates.
 -   `GEMINI_MODEL` holds the exact ID of a model that the API key lists as available and that supports function calling.
 -   In production, secrets are configured in the Render environment.
 -   Deployment tooling may keep its own keys in the local `.env` (for example a Render API key). The application never reads them and they are never set on the service.
@@ -380,6 +492,8 @@ In development, Vite proxies `/api` to the backend so the UI never hardcodes a b
 
 Telegram webhooks need a public HTTPS endpoint. Locally, open a temporary HTTPS tunnel to the backend and start the server with `TELEGRAM_WEBHOOK_URL` set to the tunnel URL. One bot token has one webhook, so a local run with that variable set takes the webhook away from the deployed service; use a separate development bot or leave it unset once the demo is live.
 
+The server starts by applying pending migrations to whatever database `DATABASE_URL_UNPOOLED` points at. A local run whose `.env` holds the production connection strings therefore migrates and writes to production data; a separate Neon branch for development avoids that (`docs/04-next-decisions.md`, decision 6).
+
 Long polling is not used.
 
 ------------------------------------------------------------------------
@@ -416,6 +530,7 @@ A free hosting plan may sleep and Neon scales to zero when idle, so the first re
 ### 8.4 Telegram webhook
 
 -   URL: `https://<public-host>/webhooks/telegram`.
+-   Registered with `allowed_updates: ["message", "callback_query"]`: text messages and presses of inline buttons. Telegram `getWebhookInfo` lists both.
 -   The secret token is validated on every webhook request.
 -   The Telegram token never appears in the frontend or the repository.
 
@@ -441,11 +556,17 @@ Details are in document 01, section 9. Summary:
 | Duplicate updates | Telegram `update_id` stored in PostgreSQL |
 | Safe retry on Web | The client's request ID is the user message ID, so a retry never creates a second message |
 | Concurrency | One run at a time per conversation; conversations independent |
+| Progress | Three phases derived in the Conversation Service, the same for both channels; a phase names an activity, never reasoning |
+| Cancellation | By run ID through `cancelRun` only. The outcome is fixed at one synchronous point, so an acknowledged cancel is never followed by a reply; repeated cancels are harmless; a late cancel answers `not_active` |
+| Cancelled turn | Removed from the Agent's thread and the previous search restored; the user message is stored as `cancelled` |
+| Disconnect | Closing the Web tab never cancels a run; the reply is stored and shown on reopening |
+| Telegram status and buttons | Best effort, each call within its own 5 s deadline, never retried, so a rate limit cannot hold the reply |
+| Stale or duplicate button | Answered with a short notice; never runs the Agent twice and never throws |
 | Database failure | Startup fails clearly; requests get 503; a failed run is retryable |
 
 ### Scaling path
 
-Start with one backend instance. When real concurrency requires it: move per-conversation locking to PostgreSQL-backed coordination or a durable queue, tune the pool, add user and provider rate limits, consider a worker for long runs, and monitor quota, latency, errors, delivery and connections. No Redis or distributed queue before a measured need.
+Start with one backend instance. The per-conversation lock, the in-flight request set and the run registry behind Cancel are process-local, so a second instance needs them moved to PostgreSQL-backed coordination or a durable queue first. No Redis or distributed queue before a measured need. The options, with a recommendation for each, are in `docs/04-next-decisions.md` (decisions 8 and 16).
 
 ------------------------------------------------------------------------
 
@@ -479,7 +600,7 @@ Start with one backend instance. When real concurrency requires it: move per-con
 
 ### Submission explanation
 
-A short section titled `What I would improve with more time`, for example: cross-channel account linking and handoff, confirmation flow for a real booking action, a real flight-data provider, durable background jobs, Agent evaluations.
+A short section titled `What I would improve with more time`, for example: cross-channel account linking and handoff, handling a new message during a run, confirmation flow for a real booking action, a real flight-data provider, durable background jobs, Agent evaluations. `docs/04-next-decisions.md` lists these and the open fixes as decisions, each with its options and a recommendation.
 
 ------------------------------------------------------------------------
 
@@ -636,6 +757,14 @@ Web message → Hono → Conversation Service → LangGraph Agent → Gemini
 -   **Deliverables:** public Web URL, bot link, README, video, improvement notes.
 -   **Acceptance criteria:** `/healthz` is healthy on the public URL; the reference scenario works on the public Web chat and in Telegram, including after an idle period; the checklist in section 10 is complete.
 -   **Definition of Done:** a reviewer can open the link, talk to the assistant in both channels, and find setup, architecture, decisions and limitations in the README.
+
+### Phase 11 --- Channel Interactions & Run Control
+
+-   **Goal:** The two nice-to-haves "Channel-native interactions" and "Progress and control" (11.2).
+-   **Scope:** `progress` and `cancelled` events, the run registry and `cancelRun`, the abort signal through the Agent and the tool, rollback of a cancelled turn, the `cancelled` message status (migration 003), the Web cancel route, Cancel button and phase labels, the Telegram status message, flight list with inline buttons, callback-query handler and `/cancel`.
+-   **Files and components:** `shared/src/contract.ts`, `agent/agent.ts`, `agent/errors.ts`, `agent/tools/searchFlights.ts`, `conversations/conversation.service.ts`, `channels/web.routes.ts`, `channels/telegram.webhook.ts`, `channels/telegram.render.ts`, `db/migrations/index.ts`, `server.ts`; `useChatStream`, `MessageComposer`, `MessageBubble`, `TypingIndicator`, `ChatPage`, `api/client.ts`.
+-   **Dependencies:** Phases 5 to 9.
+-   **Status:** implemented. Backend tests cover the runner, the service and the Web route. The Telegram interactions and the Web UI changes have no tests yet, and the check in a browser and in a real Telegram chat is manual (`docs/04-next-decisions.md`, decision 1).
 
 ------------------------------------------------------------------------
 
