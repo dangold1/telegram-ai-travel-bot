@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AgentRunner } from "../agent/agent.js";
-import { classifyAgentError } from "../agent/errors.js";
-import type { AgentEvent, TravelSnapshot } from "@app/shared/contract";
+import { classifyAgentError, RunCancelledError } from "../agent/errors.js";
+import type { AgentEvent, RunPhase, TravelSnapshot } from "@app/shared/contract";
 import { errorFields, type Logger } from "../observability/logger.js";
 import type { Channel, Conversation, ConversationRepository } from "./conversation.repository.js";
 import type { Message, MessageRepository } from "./message.repository.js";
@@ -24,7 +24,17 @@ export type IncomingMessage = {
 
 export type ProcessResult =
   | { status: "completed"; messageId: string; content: string }
-  | { status: "failed"; error: MessageError };
+  | { status: "failed"; error: MessageError }
+  | { status: "cancelled"; runId: string };
+
+/** `not_active`: no such run, or it is past the point where it could still be cancelled. */
+export type CancelResult = { status: "cancelled"; runId: string } | { status: "not_active" };
+
+/**
+ * The running run of a conversation. `cancelRequested` and `settled` fix its outcome: whichever
+ * is set first wins, and each is set without an `await` before it.
+ */
+type ActiveRun = { runId: string; controller: AbortController; cancelRequested: boolean; settled: boolean };
 
 /** Also used for a conversation that exists but belongs to someone else. */
 export class ConversationNotFoundError extends Error {
@@ -60,9 +70,11 @@ export function createConversationService(deps: {
   const { conversations, messages, runner, logger } = deps;
   const resultTimeoutMs = deps.resultTimeoutMs ?? 90_000;
 
-  // Both are process-local, which is correct for the single instance this service runs as.
+  // All three are process-local, which is correct for the single instance this service runs as.
   const inFlight = new Set<string>();
   const locks = new Map<string, Promise<void>>();
+  // One entry per conversation is enough: the lock lets one run at a time.
+  const activeRuns = new Map<string, ActiveRun>();
 
   /** Runs tasks of one conversation strictly one after another. Other conversations are not delayed. */
   function withConversationLock<T>(conversationId: string, task: () => Promise<T>): Promise<T> {
@@ -122,6 +134,15 @@ export function createConversationService(deps: {
     const trace = { ...input.trace, runId, conversationId: conversation.id, channel: input.channel };
     const logFields = () => ({ ...trace, durationMs: Date.now() - startedAt });
     let ownsMessage = false;
+    let run: ActiveRun | undefined;
+    const cancelled = async (): Promise<ProcessResult> => {
+      await messages
+        .setStatus(input.messageId, "cancelled")
+        .catch((e) => logger.error("message_status_update_failed", errorFields(e)));
+      logger.info("agent_run_cancelled", logFields());
+      emit({ type: "cancelled", runId });
+      return { status: "cancelled", runId };
+    };
 
     try {
       const { message, created } = await messages.insertUser({
@@ -144,7 +165,18 @@ export function createConversationService(deps: {
       }
       ownsMessage = true;
 
+      const active: ActiveRun = { runId, controller: new AbortController(), cancelRequested: false, settled: false };
+      run = active;
+      activeRuns.set(conversation.id, active);
       emit({ type: "agent_started", runId });
+      // One mapping from run events to phases for every channel; a phase is sent when it changes.
+      let phase: RunPhase | undefined;
+      const progress = (next: RunPhase) => {
+        if (next === phase) return;
+        phase = next;
+        emit({ type: "progress", phase });
+      };
+      progress("thinking");
       let toolStartedAt = Date.now();
       const { text } = await runner.run(
         {
@@ -154,15 +186,24 @@ export function createConversationService(deps: {
           retry: !created,
           flightCards: input.flightCards,
           trace,
+          signal: active.controller.signal,
         },
         (event) => {
+          // Nothing of a cancelled run reaches the channel but `cancelled` itself.
+          if (active.cancelRequested) return;
           if (event.type === "tool_started") toolStartedAt = Date.now();
           if (event.type === "tool_completed") {
             logger.info("tool_completed", { ...logFields(), tool: event.tool, durationMs: Date.now() - toolStartedAt });
           }
           emit(event);
+          if (event.type === "tool_started") progress("searching_flights");
+          if (event.type === "tool_completed") progress("preparing_results");
         },
       );
+
+      // The decision point: a cancel requested before here wins, one requested after is refused.
+      if (active.cancelRequested) return await cancelled();
+      active.settled = true;
 
       const reply = await messages.insertReply({
         conversationId: conversation.id,
@@ -175,6 +216,9 @@ export function createConversationService(deps: {
       emit({ type: "completed", messageId: reply.id, content: reply.content });
       return { status: "completed", messageId: reply.id, content: reply.content };
     } catch (err) {
+      // The same decision point for a run that failed.
+      if (run?.cancelRequested) return await cancelled();
+      if (run) run.settled = true;
       logger.error("agent_run_failed", { ...logFields(), ...errorFields(err) });
       if (ownsMessage) {
         await messages
@@ -182,6 +226,8 @@ export function createConversationService(deps: {
           .catch((e) => logger.error("message_status_update_failed", errorFields(e)));
       }
       return fail(classifyAgentError(err));
+    } finally {
+      if (run) activeRuns.delete(conversation.id);
     }
   }
 
@@ -201,6 +247,21 @@ export function createConversationService(deps: {
     async getTravel(ownerId: string, conversationId: string): Promise<TravelSnapshot | null> {
       const conversation = await getOwned(ownerId, conversationId);
       return runner.getTravel(conversation.threadId);
+    },
+
+    /**
+     * Cancels the conversation's running run, the one with `runId` when given. Returns at once: the
+     * run's own events end with `cancelled`. Only this aborts a run; a closed channel never does.
+     */
+    async cancelRun(ownerId: string, conversationId: string, runId?: string): Promise<CancelResult> {
+      const conversation = await getOwned(ownerId, conversationId);
+      const run = activeRuns.get(conversation.id);
+      if (!run || run.settled || (runId !== undefined && run.runId !== runId)) return { status: "not_active" };
+      if (!run.cancelRequested) {
+        run.cancelRequested = true;
+        run.controller.abort(new RunCancelledError());
+      }
+      return { status: "cancelled", runId: run.runId };
     },
 
     /**

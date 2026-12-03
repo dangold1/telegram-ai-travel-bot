@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { AIMessage, type BaseMessage, type ToolMessage } from "@langchain/core/messages";
 import { copyCheckpoint, MemorySaver } from "@langchain/langgraph";
-import { fakeModel, tool } from "langchain";
+import { fakeModel, tool, type ToolRuntime } from "langchain";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { createAgentRunner, type RunEvent } from "../src/agent/agent.js";
+import { createAgentRunner, type AgentRunInput, type AgentRunner, type RunEvent } from "../src/agent/agent.js";
+import { RunCancelledError } from "../src/agent/errors.js";
+import { createSearchFlightsTool } from "../src/agent/tools/searchFlights.js";
 
 const NOW = new Date("2026-12-02T10:00:00Z");
 
@@ -13,8 +15,29 @@ const callSearch = (args: Record<string, unknown>, id: string = randomUUID()) =>
 
 const toolTexts = (messages: BaseMessage[]) => messages.filter((m) => m.getType() === "tool").map((m) => m.text);
 const numbers = (travel: { outbound: { flightNumber: string }[] } | null) => travel?.outbound.map((f) => f.flightNumber);
+/** What the model was sent besides the system prompt. */
+const conversation = (messages: BaseMessage[]) => messages.filter((m) => m.getType() !== "system");
+const withToolCalls = (message: BaseMessage) => Boolean((message as AIMessage).tool_calls?.length);
 
 const route = { origin: "Tel Aviv", destination: "London", departureDate: "2026-12-07" };
+
+/** A search that only ends when its run is cancelled or times out. */
+const waitingSearch = () =>
+  tool(
+    (_input, runtime: ToolRuntime) =>
+      new Promise<string>((_resolve, reject) => runtime.signal?.addEventListener("abort", () => reject(runtime.signal!.reason))),
+    { name: "search_flights", description: "Search flights", schema: z.object({ origin: z.string() }) },
+  );
+
+/** Runs a turn and cancels it as soon as it reports the event `on`. */
+async function cancelledTurn(runner: AgentRunner, input: AgentRunInput, on: RunEvent["type"]) {
+  const controller = new AbortController();
+  const cancel = new RunCancelledError();
+  const run = runner.run({ ...input, signal: controller.signal }, (e) => {
+    if (e.type === on) controller.abort(cancel);
+  });
+  await expect(run).rejects.toBe(cancel);
+}
 
 describe("travel assistant agent", () => {
   it("runs the reference scenario: clarify, search, then refine keeping the context", async () => {
@@ -260,5 +283,106 @@ describe("travel assistant agent", () => {
 
     expect(result.text).toBe("Sure, what else?");
     expect(await runner.getTravel(threadId)).toBeNull();
+  });
+});
+
+describe("cancelled turns", () => {
+  it("forgets a turn cancelled during a search", async () => {
+    const model = fakeModel()
+      .respond(new AIMessage("Where would you like to go?"))
+      .respond(callSearch({ origin: "Tel Aviv" }))
+      .respond(new AIMessage("Paris it is."));
+    const runner = createAgentRunner({ model, checkpointer: new MemorySaver(), tools: [waitingSearch()], timeoutMs: 5000, now: () => NOW });
+    const threadId = randomUUID();
+    await runner.run({ threadId, messageId: randomUUID(), text: "I want to fly somewhere." });
+
+    await cancelledTurn(runner, { threadId, messageId: randomUUID(), text: "From Tel Aviv." }, "tool_started");
+    await runner.run({ threadId, messageId: randomUUID(), text: "Actually, to Paris." });
+
+    const sent = conversation(model.calls[2]!.messages);
+    expect(sent.map((m) => m.text)).toEqual(["I want to fly somewhere.", "Where would you like to go?", "Actually, to Paris."]);
+    expect(sent.some(withToolCalls)).toBe(false);
+  });
+
+  it("forgets a cancelled first turn", async () => {
+    const model = fakeModel().respond(callSearch({ origin: "Tel Aviv" })).respond(new AIMessage("Hello!"));
+    const runner = createAgentRunner({ model, checkpointer: new MemorySaver(), tools: [waitingSearch()], timeoutMs: 5000, now: () => NOW });
+    const threadId = randomUUID();
+
+    await cancelledTurn(runner, { threadId, messageId: randomUUID(), text: "From Tel Aviv." }, "tool_started");
+    await runner.run({ threadId, messageId: randomUUID(), text: "Hi" });
+
+    expect(conversation(model.calls[1]!.messages).map((m) => m.text)).toEqual(["Hi"]);
+  });
+
+  it("restores the previous search when a turn is cancelled after its search ran", async () => {
+    const model = fakeModel()
+      .respond(callSearch({ ...route, maxBudget: 500 }))
+      .respond(new AIMessage("Found some."))
+      .respond(callSearch({ ...route, maxBudget: 600 }))
+      .respond(new AIMessage("Never shown."));
+    const runner = createAgentRunner({ model, checkpointer: new MemorySaver(), timeoutMs: 5000, now: () => NOW });
+    const threadId = randomUUID();
+    await runner.run({ threadId, messageId: randomUUID(), text: "Tel Aviv to London on Dec 7, up to $500" });
+
+    await cancelledTurn(runner, { threadId, messageId: randomUUID(), text: "Up to $600 then" }, "tool_completed");
+
+    expect((await runner.getTravel(threadId))?.context.maxBudget).toBe(500);
+
+    // A first search cancelled the same way leaves no search behind.
+    const first = createAgentRunner({
+      model: fakeModel().respond(callSearch(route)).respond(new AIMessage("Never shown.")),
+      checkpointer: new MemorySaver(),
+      timeoutMs: 5000,
+      now: () => NOW,
+    });
+    const fresh = randomUUID();
+    await cancelledTurn(first, { threadId: fresh, messageId: randomUUID(), text: "Tel Aviv to London on Dec 7" }, "tool_completed");
+    expect(await first.getTravel(fresh)).toBeNull();
+  });
+
+  it("keeps an earlier unanswered message when its retry is cancelled", async () => {
+    const model = fakeModel()
+      .respond(Object.assign(new Error("HTTP 400"), { statusCode: 400 }))
+      .respond(new AIMessage("Answer to B."))
+      .respond(callSearch({ origin: "Tel Aviv" }))
+      .respond(new AIMessage("Answer to C."));
+    const runner = createAgentRunner({ model, checkpointer: new MemorySaver(), tools: [waitingSearch()], timeoutMs: 5000, now: () => NOW });
+    const threadId = randomUUID();
+    const a = { threadId, messageId: randomUUID(), text: "A" };
+    await expect(runner.run(a)).rejects.toThrow();
+    await runner.run({ threadId, messageId: randomUUID(), text: "B" });
+
+    await cancelledTurn(runner, { ...a, retry: true }, "tool_started");
+    await runner.run({ threadId, messageId: randomUUID(), text: "C" });
+
+    expect(conversation(model.calls[3]!.messages).map((m) => m.text)).toEqual(["A", "B", "Answer to B.", "C"]);
+  });
+
+  it("repairs a thread left with an unanswered tool call", async () => {
+    const model = fakeModel().respond(callSearch({ origin: "Tel Aviv" })).respond(new AIMessage("Hello again."));
+    const runner = createAgentRunner({ model, checkpointer: new MemorySaver(), tools: [waitingSearch()], timeoutMs: 50, now: () => NOW });
+    const threadId = randomUUID();
+    await expect(runner.run({ threadId, messageId: randomUUID(), text: "From Tel Aviv." })).rejects.toThrow();
+
+    const result = await runner.run({ threadId, messageId: randomUUID(), text: "Hi" });
+
+    expect(result.text).toBe("Hello again.");
+    expect(model.calls[1]!.messages.some(withToolCalls)).toBe(false);
+  });
+
+  it("writes no flight results once the run is cancelled", async () => {
+    const search = createSearchFlightsTool(() => NOW);
+    const call = { name: "search_flights", args: route, id: "call-1", type: "tool_call" as const };
+    const written: unknown[] = [];
+    const writer = (chunk: unknown) => written.push(chunk);
+    const cancel = new RunCancelledError();
+
+    await expect(search.invoke(call, { signal: AbortSignal.abort(cancel), writer } as never)).rejects.toBe(cancel);
+    expect(written).toEqual([]);
+
+    // The same call on a live run does write them.
+    await search.invoke(call, { writer } as never);
+    expect(written).toHaveLength(1);
   });
 });

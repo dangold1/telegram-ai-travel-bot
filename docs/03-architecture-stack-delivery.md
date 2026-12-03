@@ -479,7 +479,7 @@ Start with one backend instance. When real concurrency requires it: move per-con
 
 ### Submission explanation
 
-A short section titled `What I would improve with more time`, for example: cross-channel account linking and handoff, confirmation flow for a real booking action, Telegram inline buttons for flight options, cancellation of a running request, a real flight-data provider, durable background jobs, Agent evaluations.
+A short section titled `What I would improve with more time`, for example: cross-channel account linking and handoff, confirmation flow for a real booking action, a real flight-data provider, durable background jobs, Agent evaluations.
 
 ------------------------------------------------------------------------
 
@@ -510,8 +510,8 @@ Optional in the assignment. Core requirements are completed first.
 
 | Nice-to-have | Status | Notes |
 |---|---|---|
-| Channel-native interactions | Partial | Flight cards on Web, with the same options as plain text on Telegram. No Telegram buttons |
-| Progress and control | Partial | Tool progress on Web and typing indicator on Telegram. No cancel |
+| Channel-native interactions | Done | Flight cards on Web. On Telegram, a numbered flight list with inline buttons: details in place, back to the list, and Compare as an agent turn |
+| Progress and control | Done | Thinking, searching and preparing phases on both channels (Web status line, one edited Telegram status message). Cancel by run ID from the Web button, the Telegram status button or `/cancel`; a cancelled turn is removed from the agent's thread |
 | Conversation handoff | Not done | Web and Telegram conversations are separate |
 | Handling interruptions | Not done | Messages in one conversation are processed in order |
 | Clear action confirmation | Not applicable | The assistant performs no action that changes anything; it never books |

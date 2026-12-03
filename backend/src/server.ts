@@ -86,7 +86,8 @@ async function main() {
       telegram.bot.api
         .setWebhook(env.TELEGRAM_WEBHOOK_URL, {
           secret_token: env.TELEGRAM_WEBHOOK_SECRET,
-          allowed_updates: ["message"],
+          // Button presses arrive as callback queries.
+          allowed_updates: ["message", "callback_query"],
         })
         .then(() => logger.info("telegram_webhook_registered"))
         .catch((err) => logger.error("telegram_webhook_failed", errorFields(err)));

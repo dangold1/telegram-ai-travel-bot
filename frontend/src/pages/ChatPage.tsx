@@ -25,6 +25,8 @@ export function ChatPage({ initialConversationId }: ChatPageProps) {
       void travel.reload();
     },
     onTravel: travel.setTravel,
+    // A search of the cancelled run was taken back, so the previous one is shown again.
+    onCancelled: () => void travel.reload(),
   });
   const busy = chat.status === "connecting" || chat.status === "streaming";
 
@@ -75,6 +77,11 @@ export function ChatPage({ initialConversationId }: ChatPageProps) {
       </main>
 
       <footer className="space-y-2 border-t border-stone-200 bg-white px-4 py-3">
+        {/* First, so the composer stays the footer's last child and keeps its spacing (space-y adds a
+            bottom margin to every child but the last); an sr-only element takes no room itself. */}
+        <p aria-live="polite" className="sr-only">
+          {chat.status === "cancelled" ? "Response cancelled." : ""}
+        </p>
         {chat.error ? (
           <ErrorBanner message={chat.error.message} retryable={chat.error.retryable} onRetry={retry} />
         ) : (
@@ -85,6 +92,8 @@ export function ChatPage({ initialConversationId }: ChatPageProps) {
           disabled={busy || conversation.isLoading || !conversationId}
           onChange={setDraft}
           onSubmit={submit}
+          onCancel={chat.canCancel || chat.cancelling ? chat.cancel : undefined}
+          cancelling={chat.cancelling}
         />
       </footer>
     </div>

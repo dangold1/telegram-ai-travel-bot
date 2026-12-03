@@ -53,4 +53,13 @@ export const migrations: Migration[] = [
         on processed_telegram_updates (next_attempt_at) where status = 'retrying'`,
     ],
   },
+  {
+    // A user message whose run the user cancelled. Like a failed one, it can be sent again.
+    id: "003_message_cancelled",
+    statements: [
+      `alter table messages drop constraint if exists messages_status_check`,
+      `alter table messages add constraint messages_status_check
+        check (status in ('pending', 'completed', 'failed', 'cancelled'))`,
+    ],
+  },
 ];

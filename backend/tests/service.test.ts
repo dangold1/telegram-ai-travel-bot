@@ -3,8 +3,8 @@ import { AIMessage } from "@langchain/core/messages";
 import { MemorySaver } from "@langchain/langgraph";
 import { fakeModel } from "langchain";
 import { describe, expect, it, vi } from "vitest";
-import { createAgentRunner } from "../src/agent/agent.js";
-import { EmptyResponseError } from "../src/agent/errors.js";
+import { createAgentRunner, type AgentRunInput } from "../src/agent/agent.js";
+import { EmptyResponseError, RunCancelledError } from "../src/agent/errors.js";
 import type { AgentEvent, TravelSnapshot } from "@app/shared/contract";
 import { createConversationRepository } from "../src/conversations/conversation.repository.js";
 import { ConversationNotFoundError, createConversationService } from "../src/conversations/conversation.service.js";
@@ -22,9 +22,10 @@ async function setup(
 ) {
   const db = await createTestDb();
   const runner = stubRunner(script, travel);
+  const messages = createMessageRepository(db);
   const service = createConversationService({
     conversations: createConversationRepository(db),
-    messages: createMessageRepository(db),
+    messages,
     runner,
     logger: options.logger ?? silentLogger,
     resultTimeoutMs: options.resultTimeoutMs,
@@ -41,10 +42,26 @@ async function setup(
     service.processMessage({ ...input(message), messageId }, onEvent);
   const transcript = async () =>
     (await service.listMessages(OWNER, conversation.id)).map((m) => `${m.role}:${m.content}:${m.status}`);
-  return { service, runner, conversation, input, send, transcript };
+  return { service, runner, messages, conversation, input, send, transcript };
 }
 
 const rateLimited = () => Object.assign(new Error("quota"), { statusCode: 429 });
+
+/** A scripted run that only ends when it is cancelled. */
+const untilCancelled = (input: AgentRunInput) =>
+  new Promise<string>((_resolve, reject) => input.signal!.addEventListener("abort", () => reject(input.signal!.reason)));
+
+/** The run ID announced by `agent_started`, once the run has started. */
+async function startedRunId(events: AgentEvent[]): Promise<string> {
+  let runId: string | undefined;
+  await vi.waitFor(() => {
+    runId = events.find((e) => e.type === "agent_started")?.runId;
+    expect(runId).toBeDefined();
+  });
+  return runId!;
+}
+
+const terminal = (events: AgentEvent[]) => events.filter((e) => ["completed", "error", "cancelled"].includes(e.type));
 
 describe("processMessage", () => {
   it("stores both messages and reports the reply", async () => {
@@ -55,7 +72,7 @@ describe("processMessage", () => {
     const result = await send("Find me a flight", messageId, (e) => events.push(e));
 
     expect(result).toMatchObject({ status: "completed", content: "Here are your flights." });
-    expect(events.map((e) => e.type)).toEqual(["agent_started", "completed"]);
+    expect(events.map((e) => e.type)).toEqual(["agent_started", "progress", "completed"]);
     const [user, assistant] = await service.listMessages(OWNER, conversation.id);
     expect(user).toMatchObject({ id: messageId, role: "user", content: "Find me a flight", status: "completed" });
     expect(assistant).toMatchObject({ role: "assistant", content: "Here are your flights.", status: "completed" });
@@ -352,7 +369,16 @@ describe("processMessage", () => {
       (e) => events.push(e),
     );
 
-    expect(events.map((e) => e.type)).toEqual(["agent_started", "tool_started", "tool_completed", "token", "completed"]);
+    expect(events.map((e) => e.type)).toEqual([
+      "agent_started",
+      "progress",
+      "tool_started",
+      "progress",
+      "tool_completed",
+      "progress",
+      "token",
+      "completed",
+    ]);
     const toolLog = lines.find((l) => l.event === "tool_completed");
     expect(toolLog).toMatchObject({ tool: "search_flights", conversationId: conversation.id, channel: "web" });
     expect(toolLog!.durationMs).toBeGreaterThanOrEqual(4);
@@ -521,5 +547,232 @@ describe("processMessage", () => {
     const travel = { status: "ok" } as TravelSnapshot;
     const { service, conversation } = await setup([], travel);
     expect(await service.getTravel(OWNER, conversation.id)).toBe(travel);
+  });
+});
+
+describe("run progress and cancellation", () => {
+  it("reports thinking, searching and preparing in order, each once", async () => {
+    const { send } = await setup([
+      async (_input, onEvent) => {
+        onEvent?.({ type: "tool_started", tool: "search_flights" });
+        onEvent?.({ type: "tool_started", tool: "search_flights" });
+        onEvent?.({ type: "tool_completed", tool: "search_flights" });
+        return "Done.";
+      },
+    ]);
+    const events: AgentEvent[] = [];
+
+    await send("Find me a flight", randomUUID(), (e) => events.push(e));
+
+    expect(events.flatMap((e) => (e.type === "progress" ? [e.phase] : []))).toEqual([
+      "thinking",
+      "searching_flights",
+      "preparing_results",
+    ]);
+  });
+
+  it("cancels a running run", async () => {
+    const { service, runner, conversation, input, transcript } = await setup([untilCancelled]);
+    const events: AgentEvent[] = [];
+    const onResult = vi.fn(async () => {});
+    const running = service.processMessage(input("Find me a flight"), (e) => events.push(e), onResult);
+    const runId = await startedRunId(events);
+
+    const cancel = await service.cancelRun(OWNER, conversation.id, runId);
+    const result = await running;
+
+    expect(cancel).toEqual({ status: "cancelled", runId });
+    expect(result).toEqual({ status: "cancelled", runId });
+    expect(await transcript()).toEqual(["user:Find me a flight:cancelled"]);
+    expect(runner.calls[0]!.signal!.reason).toBeInstanceOf(RunCancelledError);
+    expect(terminal(events)).toEqual([{ type: "cancelled", runId }]);
+    expect(events.at(-1)).toEqual({ type: "cancelled", runId });
+    expect(onResult).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledWith(result);
+  });
+
+  it("sends no event after a cancel except cancelled", async () => {
+    const { service, conversation, input } = await setup([
+      async (run, onEvent) => {
+        await new Promise((resolve) => run.signal!.addEventListener("abort", resolve));
+        onEvent?.({ type: "token", delta: "Too late." });
+        throw run.signal!.reason;
+      },
+    ]);
+    const events: AgentEvent[] = [];
+    const running = service.processMessage(input("Find me a flight"), (e) => events.push(e));
+
+    await service.cancelRun(OWNER, conversation.id, await startedRunId(events));
+    await running;
+
+    expect(events.map((e) => e.type)).toEqual(["agent_started", "progress", "cancelled"]);
+  });
+
+  it("stores nothing when the run answers after it was cancelled", async () => {
+    const { service, conversation, input, transcript } = await setup([
+      async (run) => {
+        await new Promise((resolve) => run.signal!.addEventListener("abort", resolve));
+        return "Too late.";
+      },
+    ]);
+    const events: AgentEvent[] = [];
+    const running = service.processMessage(input("Find me a flight"), (e) => events.push(e));
+    const runId = await startedRunId(events);
+
+    await service.cancelRun(OWNER, conversation.id, runId);
+
+    expect(await running).toEqual({ status: "cancelled", runId });
+    expect(await transcript()).toEqual(["user:Find me a flight:cancelled"]);
+    expect(terminal(events)).toEqual([{ type: "cancelled", runId }]);
+  });
+
+  it("answers the same for a repeated cancel", async () => {
+    const { service, conversation, input } = await setup([untilCancelled]);
+    const events: AgentEvent[] = [];
+    const running = service.processMessage(input("Find me a flight"), (e) => events.push(e));
+    const runId = await startedRunId(events);
+
+    const first = await service.cancelRun(OWNER, conversation.id, runId);
+    const second = await service.cancelRun(OWNER, conversation.id, runId);
+    await running;
+
+    expect(first).toEqual({ status: "cancelled", runId });
+    expect(second).toEqual({ status: "cancelled", runId });
+    expect(terminal(events)).toEqual([{ type: "cancelled", runId }]);
+  });
+
+  it("refuses a cancel once the reply is being stored", async () => {
+    const { service, messages, conversation, input, transcript } = await setup(["Here you go."]);
+    const storing = deferred<void>();
+    const insertReply = messages.insertReply;
+    let reached = false;
+    messages.insertReply = async (reply) => {
+      reached = true;
+      await storing.promise;
+      return insertReply(reply);
+    };
+    const events: AgentEvent[] = [];
+    const running = service.processMessage(input("Find me a flight"), (e) => events.push(e));
+    await vi.waitFor(() => expect(reached).toBe(true));
+
+    const cancel = await service.cancelRun(OWNER, conversation.id, await startedRunId(events));
+    storing.resolve();
+
+    expect(cancel).toEqual({ status: "not_active" });
+    expect(await running).toMatchObject({ status: "completed", content: "Here you go." });
+    expect(await transcript()).toEqual(["user:Find me a flight:completed", "assistant:Here you go.:completed"]);
+    expect(terminal(events).map((e) => e.type)).toEqual(["completed"]);
+  });
+
+  it("refuses a cancel once the run has failed", async () => {
+    const { service, messages, conversation, input } = await setup([rateLimited()]);
+    const recording = deferred<void>();
+    const setStatus = messages.setStatus;
+    let reached = false;
+    messages.setStatus = async (id, status) => {
+      reached = true;
+      await recording.promise;
+      return setStatus(id, status);
+    };
+    const events: AgentEvent[] = [];
+    const running = service.processMessage(input("Find me a flight"), (e) => events.push(e));
+    await vi.waitFor(() => expect(reached).toBe(true));
+
+    const cancel = await service.cancelRun(OWNER, conversation.id, await startedRunId(events));
+    recording.resolve();
+
+    expect(cancel).toEqual({ status: "not_active" });
+    expect(await running).toMatchObject({ status: "failed", error: { code: "llm_unavailable" } });
+    expect(terminal(events).map((e) => e.type)).toEqual(["error"]);
+  });
+
+  it("answers not_active after completion, for an unknown run and with no run", async () => {
+    const gate = deferred<string>();
+    const { service, conversation, input } = await setup(["Here you go.", () => gate.promise]);
+    expect(await service.cancelRun(OWNER, conversation.id)).toEqual({ status: "not_active" });
+
+    const events: AgentEvent[] = [];
+    await service.processMessage(input("first"), (e) => events.push(e));
+    expect(await service.cancelRun(OWNER, conversation.id, await startedRunId(events))).toEqual({ status: "not_active" });
+
+    const held: AgentEvent[] = [];
+    const running = service.processMessage(input("second"), (e) => held.push(e));
+    await startedRunId(held);
+    expect(await service.cancelRun(OWNER, conversation.id, randomUUID())).toEqual({ status: "not_active" });
+    gate.resolve("Done.");
+    expect(await running).toMatchObject({ status: "completed", content: "Done." });
+  });
+
+  it("cannot cancel another conversation's run", async () => {
+    const gate = deferred<string>();
+    const { service, conversation, input } = await setup([() => gate.promise]);
+    const other = await service.createWebConversation(OWNER);
+    const events: AgentEvent[] = [];
+    const running = service.processMessage(input("Find me a flight"), (e) => events.push(e));
+    const runId = await startedRunId(events);
+
+    expect(await service.cancelRun(OWNER, other.id, runId)).toEqual({ status: "not_active" });
+    await expect(service.cancelRun("web:mallory", conversation.id, runId)).rejects.toBeInstanceOf(ConversationNotFoundError);
+
+    gate.resolve("Here you go.");
+    expect(await running).toMatchObject({ status: "completed", content: "Here you go." });
+  });
+
+  it("keeps other conversations running when one is cancelled", async () => {
+    const gate = deferred<string>();
+    const { service, runner, conversation, input } = await setup([untilCancelled, () => gate.promise]);
+    const other = await service.createWebConversation(OWNER);
+    const events: AgentEvent[] = [];
+    const cancelled = service.processMessage(input("in A"), (e) => events.push(e));
+    const runId = await startedRunId(events);
+    const inB = service.processMessage({ ...input("in B"), conversationId: other.id });
+    await vi.waitFor(() => expect(runner.calls).toHaveLength(2));
+
+    await service.cancelRun(OWNER, conversation.id, runId);
+    gate.resolve("reply in B");
+
+    expect(await cancelled).toEqual({ status: "cancelled", runId });
+    expect(await inB).toMatchObject({ status: "completed", content: "reply in B" });
+    expect(runner.calls[1]!.signal!.aborted).toBe(false);
+  });
+
+  it("runs the next queued message after a cancelled one", async () => {
+    const { service, runner, conversation, input, transcript } = await setup([untilCancelled, "reply two"]);
+    const events: AgentEvent[] = [];
+    const first = service.processMessage(input("one"), (e) => events.push(e));
+    const second = service.processMessage(input("two"));
+    const runId = await startedRunId(events);
+
+    await service.cancelRun(OWNER, conversation.id, runId);
+
+    expect(await first).toEqual({ status: "cancelled", runId });
+    expect(await second).toMatchObject({ status: "completed", content: "reply two" });
+    expect(runner.calls[1]!.signal!.aborted).toBe(false);
+    expect(await transcript()).toEqual(["user:one:cancelled", "user:two:completed", "assistant:reply two:completed"]);
+  });
+
+  it("runs a cancelled message again when it is sent again", async () => {
+    const { service, runner, conversation, send, transcript } = await setup([untilCancelled, "Here you go."]);
+    const messageId = randomUUID();
+    const events: AgentEvent[] = [];
+    const first = send("Find me a flight", messageId, (e) => events.push(e));
+    await service.cancelRun(OWNER, conversation.id, await startedRunId(events));
+    await first;
+
+    const again = await send("Find me a flight", messageId);
+
+    expect(again).toMatchObject({ status: "completed", content: "Here you go." });
+    expect(await transcript()).toEqual(["user:Find me a flight:completed", "assistant:Here you go.:completed"]);
+    expect(runner.calls[1]!.retry).toBe(true);
+  });
+
+  it("cancels the conversation's active run when no run ID is given", async () => {
+    const { service, conversation, input } = await setup([untilCancelled]);
+    const events: AgentEvent[] = [];
+    const running = service.processMessage(input("Find me a flight"), (e) => events.push(e));
+    const runId = await startedRunId(events);
+
+    expect(await service.cancelRun(OWNER, conversation.id)).toEqual({ status: "cancelled", runId });
+    expect(await running).toEqual({ status: "cancelled", runId });
   });
 });

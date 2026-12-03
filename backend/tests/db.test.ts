@@ -22,7 +22,7 @@ describe("migrate", () => {
   it("applies the schema once", async () => {
     const pglite = new PGlite();
     const fresh: Db = { query: (text, params) => pglite.query(text, params as any[]) };
-    expect(await migrate(fresh)).toEqual(["001_init", "002_telegram_delivery_retry"]);
+    expect(await migrate(fresh)).toEqual(["001_init", "002_telegram_delivery_retry", "003_message_cancelled"]);
     expect(await migrate(fresh)).toEqual([]);
   });
 
@@ -140,6 +140,37 @@ describe("message repository", () => {
     await messages.setStatus(id, "failed");
 
     expect((await messages.listByConversation(conv.id))[0]?.status).toBe("completed");
+  });
+
+  it("stores a cancelled user message", async () => {
+    const conv = await conversations.createWeb("web:a");
+    const id = randomUUID();
+    await messages.insertUser({ id, conversationId: conv.id, content: "question" });
+
+    await messages.setStatus(id, "cancelled");
+
+    expect((await messages.listByConversation(conv.id))[0]?.status).toBe("cancelled");
+  });
+
+  it("never turns a completed message into a cancelled one", async () => {
+    const conv = await conversations.createWeb("web:a");
+    const id = randomUUID();
+    await messages.insertUser({ id, conversationId: conv.id, content: "question" });
+    await messages.insertReply({ conversationId: conv.id, userMessageId: id, content: "answer" });
+
+    await messages.setStatus(id, "cancelled");
+
+    expect((await messages.listByConversation(conv.id))[0]?.status).toBe("completed");
+  });
+
+  it("takes a cancelled message back for a retry", async () => {
+    const conv = await conversations.createWeb("web:a");
+    const id = randomUUID();
+    await messages.insertUser({ id, conversationId: conv.id, content: "question" });
+    await messages.setStatus(id, "cancelled");
+
+    expect(await messages.claimForRetry(id)).toBe(true);
+    expect((await messages.listByConversation(conv.id))[0]?.status).toBe("pending");
   });
 
   it("finds no reply when the next message is another user message", async () => {

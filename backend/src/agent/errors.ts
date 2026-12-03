@@ -5,10 +5,11 @@ import { errorFields, type Logger } from "../observability/logger.js";
  * What the model is told when a tool crashes: a fixed message. The real error is logged, never
  * shown to the model or the user. Invalid arguments are not a crash: they are left to the agent's
  * default handling, which sends the validation message back so the model can correct the call.
+ * A cancelled run is not a crash either: the cancel goes on, with no tool result.
  */
 export function safeToolError(logger?: Logger) {
   return (err: unknown, request: ToolCallRequest): string | undefined => {
-    if (ToolInvocationError.isInstance(err)) return undefined;
+    if (ToolInvocationError.isInstance(err) || err instanceof RunCancelledError) return undefined;
     const tool = request.toolCall.name;
     logger?.error("tool_failed", { tool, ...errorFields(err) });
     return JSON.stringify({ error: "tool_failed", tool, message: "The search could not be completed." });
@@ -20,6 +21,14 @@ export class EmptyResponseError extends Error {
   override name = "EmptyResponseError";
   constructor() {
     super("The model returned an empty response.");
+  }
+}
+
+/** The user cancelled the run. The reason its abort signal carries, so every layer can tell it from a failure. */
+export class RunCancelledError extends Error {
+  override name = "RunCancelledError";
+  constructor() {
+    super("The run was cancelled.");
   }
 }
 

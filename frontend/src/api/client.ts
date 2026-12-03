@@ -54,8 +54,16 @@ export async function getTravel(conversationId: string): Promise<TravelSnapshot 
 }
 
 /**
+ * Asks the backend to cancel one run. The answer only acknowledges it: the message's own stream
+ * then ends with `cancelled`. `not_active`: the run had already finished.
+ */
+export async function cancelRun(conversationId: string, runId: string): Promise<{ status: "cancelled" | "not_active" }> {
+  return (await call(`/api/conversations/${conversationId}/runs/${runId}/cancel`, { method: "POST" })).json();
+}
+
+/**
  * Sends a message and reports the run's events as they arrive. Resolves after the final
- * `completed` or `error` event; rejects when the request is refused or the stream breaks off.
+ * `completed`, `error` or `cancelled` event; rejects when the request is refused or the stream breaks off.
  */
 export async function sendMessage(
   conversationId: string,
@@ -75,7 +83,7 @@ export async function sendMessage(
   try {
     for await (const { event, data } of parseSSE(response.body)) {
       onEvent({ type: event, ...JSON.parse(data) } as AgentEvent);
-      if (event === "completed" || event === "error") finished = true;
+      if (event === "completed" || event === "error" || event === "cancelled") finished = true;
     }
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") throw err;

@@ -76,15 +76,21 @@ export type InvalidSearch = {
 };
 
 export type MessageRole = "user" | "assistant";
-export type MessageStatus = "pending" | "completed" | "failed";
+export type MessageStatus = "pending" | "completed" | "failed" | "cancelled";
+export type RunPhase = "thinking" | "searching_flights" | "preparing_results";
 
-/** Events of one message. Only the final completed or error is guaranteed; a run that starts sends agent_started first. */
+/**
+ * Events of one message. Exactly one terminal event ends it: completed, error or cancelled; a run
+ * that starts sends agent_started first. progress is sent only when the phase changes.
+ */
 export type AgentEvent =
   | { type: "agent_started"; runId: string }
+  | { type: "progress"; phase: RunPhase }
   | { type: "tool_started"; tool: string }
   | { type: "tool_completed"; tool: string }
   | { type: "flight_results"; travel: TravelSnapshot }
   /** `restart`: the answer was started again (a retry, the fallback model), so the text shown so far is dropped. */
   | { type: "token"; delta: string; restart?: true }
   | { type: "completed"; messageId: string; content: string }
-  | { type: "error"; code: "llm_unavailable" | "agent_error" | "in_progress"; message: string; retryable: boolean };
+  | { type: "error"; code: "llm_unavailable" | "agent_error" | "in_progress"; message: string; retryable: boolean }
+  | { type: "cancelled"; runId: string };

@@ -164,6 +164,8 @@ export function createSearchFlightsTool(now: () => Date = () => new Date()) {
     async (input, runtime: ToolRuntime) => {
       const result = runFlightSearch(input, now());
       if ("error" in result) return JSON.stringify(result);
+      // A cancelled run shows no results.
+      runtime.signal?.throwIfAborted();
       // Reaches the client while the model is still writing its answer.
       runtime.writer?.(result);
       return new Command({

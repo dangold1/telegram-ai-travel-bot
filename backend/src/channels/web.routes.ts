@@ -97,6 +97,12 @@ export function createWebRoutes(deps: {
     return c.json({ travel: await service.getTravel(c.var.ownerId, conversation.id) });
   });
 
+  // Only acknowledges the cancel: the message's own event stream then ends with `cancelled`.
+  routes.post("/conversations/:id/runs/:runId/cancel", async (c) => {
+    const conversation = await owned(c.var.ownerId, c.req.param("id"));
+    return c.json(await service.cancelRun(c.var.ownerId, conversation.id, c.req.param("runId")));
+  });
+
   // Per session, in this process's memory: correct for the single instance this service runs as.
   const messageLimit = rateLimiter<WebEnv>({
     windowMs: 60_000,

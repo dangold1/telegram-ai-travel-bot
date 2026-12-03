@@ -2,10 +2,11 @@ import { randomUUID } from "node:crypto";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { AIMessage } from "@langchain/core/messages";
 import { MemorySaver } from "@langchain/langgraph";
-import { fakeModel } from "langchain";
-import { describe, expect, it } from "vitest";
+import { fakeModel, tool, type ToolRuntime } from "langchain";
+import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { createAgentRunner, type RunEvent } from "../src/agent/agent.js";
-import { classifyAgentError, isTransientLlmError } from "../src/agent/errors.js";
+import { classifyAgentError, isTransientLlmError, RunCancelledError } from "../src/agent/errors.js";
 import { createModels, FALLBACK_GEMINI_MODEL } from "../src/agent/model.js";
 import { createLogger } from "../src/observability/logger.js";
 import { hangingModel, streamingModel } from "./helpers.js";
@@ -188,8 +189,66 @@ describe("LLM retries and timeout", () => {
   });
 });
 
+describe("cancellation", () => {
+  const input = () => ({ threadId: randomUUID(), messageId: randomUUID(), text: "Hi" });
+
+  it("stops a model call when the run is cancelled", async () => {
+    const model = hangingModel();
+    const { runner } = setup(model as never);
+    const controller = new AbortController();
+    const cancel = new RunCancelledError();
+    const run = runner.run({ ...input(), signal: controller.signal });
+    await vi.waitFor(() => expect(model.callCount).toBe(1));
+
+    const cancelledAt = Date.now();
+    controller.abort(cancel);
+
+    await expect(run).rejects.toBe(cancel);
+    expect(Date.now() - cancelledAt).toBeLessThan(1000);
+  });
+
+  it("does not report a cancelled tool as a tool failure", async () => {
+    const waiting = tool(
+      (_input, runtime: ToolRuntime) =>
+        new Promise<string>((_resolve, reject) => runtime.signal?.addEventListener("abort", () => reject(runtime.signal!.reason))),
+      { name: "wait", description: "Waits until the run is cancelled", schema: z.object({}) },
+    );
+    const model = fakeModel().respond(
+      new AIMessage({ content: "", tool_calls: [{ name: "wait", args: {}, id: "call-1", type: "tool_call" }] }),
+    );
+    const lines: Record<string, unknown>[] = [];
+    const runner = createAgentRunner({
+      model,
+      checkpointer: new MemorySaver(),
+      tools: [waiting],
+      timeoutMs: 5000,
+      logger: createLogger("info", (line) => lines.push(JSON.parse(line))),
+      now: () => NOW,
+    });
+    const controller = new AbortController();
+    const cancel = new RunCancelledError();
+
+    const run = runner.run({ ...input(), signal: controller.signal }, (e) => {
+      if (e.type === "tool_started") controller.abort(cancel);
+    });
+
+    await expect(run).rejects.toBe(cancel);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(lines.map((l) => l.event)).not.toContain("tool_failed");
+  });
+
+  it("rejects a run cancelled before it started", async () => {
+    const { model, runner } = setup(fakeModel().respond(new AIMessage("Too late.")));
+    const cancel = new RunCancelledError();
+
+    await expect(runner.run({ ...input(), signal: AbortSignal.abort(cancel) })).rejects.toBe(cancel);
+
+    expect(model.callCount).toBe(0);
+  });
+});
+
 describe("model fallback", () => {
-  const withFallback = (model: ReturnType<typeof fakeModel>, fallbackModel: ReturnType<typeof fakeModel>, maxRetries = 0) =>
+  const withFallback =(model: ReturnType<typeof fakeModel>, fallbackModel: ReturnType<typeof fakeModel>, maxRetries = 0) =>
     createAgentRunner({
       model,
       fallbackModel,

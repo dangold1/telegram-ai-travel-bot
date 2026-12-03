@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { travelSnapshotSchema, type TravelSnapshot } from "@app/shared/contract";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
-import { HumanMessage, SystemMessage, type AIMessage, type BaseMessage } from "@langchain/core/messages";
+import { HumanMessage, RemoveMessage, SystemMessage, type AIMessage, type BaseMessage } from "@langchain/core/messages";
 import type { StructuredToolInterface } from "@langchain/core/tools";
 import type { BaseCheckpointSaver } from "@langchain/langgraph";
 import { withLangGraph } from "@langchain/langgraph/zod";
@@ -14,7 +14,7 @@ import {
   toolErrorMiddleware,
 } from "langchain";
 import { z } from "zod";
-import type { Logger } from "../observability/logger.js";
+import { errorFields, type Logger } from "../observability/logger.js";
 import { EmptyResponseError, failureReason, isTransientLlmError, safeToolError } from "./errors.js";
 import { travelAssistantPrompt } from "./prompt.js";
 import { createSearchFlightsTool } from "./tools/searchFlights.js";
@@ -41,6 +41,8 @@ export type AgentRunInput = RunContext & {
   text: string;
   /** The message was sent before and its run failed. An answer the thread already holds is returned as is. */
   retry?: boolean;
+  /** Aborted to cancel the run: the turn is taken back out of the thread and `run` rejects with the abort reason. */
+  signal?: AbortSignal;
 };
 
 export type AgentRunner = {
@@ -190,63 +192,102 @@ export function createAgentRunner(deps: AgentRunnerDeps): AgentRunner {
       travel?: TravelSnapshot;
     };
 
+  /**
+   * Takes a cancelled turn back out of the thread: every message the run added goes, and the
+   * search it may have run gives way to the one before. A failure is logged and the cancel goes on.
+   */
+  async function rollback(threadId: string, before: Awaited<ReturnType<typeof readThread>>, trace: RunContext["trace"]) {
+    try {
+      const kept = new Set(before.messages?.map((m) => m.id));
+      const { messages = [] } = await readThread(threadId);
+      await agent.graph.updateState(
+        { configurable: { thread_id: threadId } },
+        {
+          messages: messages.filter((m) => !kept.has(m.id)).map((m) => new RemoveMessage({ id: m.id! })),
+          // `null` clears the search: the state schema reads it as none.
+          travel: before.travel ?? null,
+        },
+        "model_request",
+      );
+    } catch (err) {
+      deps.logger?.error("cancelled_turn_rollback_failed", { ...trace, ...errorFields(err) });
+    }
+  }
+
   return {
-    async run({ threadId, messageId, text, retry, flightCards, trace }, onEvent) {
+    async run({ threadId, messageId, text, retry, flightCards, trace, signal }, onEvent) {
+      // The thread as it was before this run, which a cancelled run is rolled back to.
+      const before = await readThread(threadId);
+      const { messages = [] } = before;
       if (retry) {
         // The earlier run may have answered before it failed (the reply could not be stored).
         // Asking again would add a second answer to the thread.
-        const { messages = [] } = await readThread(threadId);
         const answer = messages.at(-1);
         const asked = messages.findLast((m) => m.getType() === "human");
         const stored = answer?.getType() === "ai" && !hasToolCalls(answer) ? answer.text.trim() : "";
         if (asked?.id === messageId && stored) {
+          signal?.throwIfAborted();
           onEvent?.({ type: "token", delta: stored });
           return { text: stored };
         }
       }
 
-      // Only the new message is sent: the checkpointer restores the rest of the thread.
-      const stream = await agent.stream(
-        { messages: [new HumanMessage({ contentBlocks: [{ type: "text", text }], id: messageId })] },
-        {
-          configurable: { thread_id: threadId },
-          context: { flightCards, trace },
-          timeout: deps.timeoutMs,
-          streamMode: ["messages", "tools", "updates", "custom"],
-        },
-      );
+      // A run that died during a tool call (a timeout, a crash, a failed rollback) left a tool
+      // call without its result, which the model would reject. That call is dropped.
+      const dangling = messages.at(-1);
+      const repair = dangling && hasToolCalls(dangling) ? [new RemoveMessage({ id: dangling.id! })] : [];
 
       let reply = "";
       // What a client shows: the text streamed so far by the model call that is answering.
       let shown = "";
       let streamingId: string | undefined;
-      for await (const part of stream) {
-        if (part[0] === "messages") {
-          // Text of the model as it is written: `text` holds text blocks only, never reasoning.
-          // Tool messages and tool-call chunks carry none.
-          const [message, metadata] = part[1];
-          if (metadata.langgraph_node === "model_request" && message.getType() === "ai" && message.text) {
-            // The chunks of one model call share an id. Another id is another call (after a
-            // search, a retry or the fallback), and its text starts over.
-            const restart = shown !== "" && message.id !== streamingId;
-            streamingId = message.id;
-            shown = (restart ? "" : shown) + message.text;
-            onEvent?.({ type: "token", delta: message.text, ...(restart && { restart }) });
+      try {
+        // Only the new message is sent: the checkpointer restores the rest of the thread.
+        const stream = await agent.stream(
+          { messages: [...repair, new HumanMessage({ contentBlocks: [{ type: "text", text }], id: messageId })] },
+          {
+            configurable: { thread_id: threadId },
+            context: { flightCards, trace },
+            timeout: deps.timeoutMs,
+            signal,
+            streamMode: ["messages", "tools", "updates", "custom"],
+          },
+        );
+
+        for await (const part of stream) {
+          if (part[0] === "messages") {
+            // Text of the model as it is written: `text` holds text blocks only, never reasoning.
+            // Tool messages and tool-call chunks carry none.
+            const [message, metadata] = part[1];
+            if (metadata.langgraph_node === "model_request" && message.getType() === "ai" && message.text) {
+              // The chunks of one model call share an id. Another id is another call (after a
+              // search, a retry or the fallback), and its text starts over.
+              const restart = shown !== "" && message.id !== streamingId;
+              streamingId = message.id;
+              shown = (restart ? "" : shown) + message.text;
+              onEvent?.({ type: "token", delta: message.text, ...(restart && { restart }) });
+            }
+          } else if (part[0] === "tools") {
+            // Only the tool's name is reported: no arguments and no raw output.
+            const { event, name } = part[1];
+            if (event === "on_tool_start") onEvent?.({ type: "tool_started", tool: name });
+            else if (event === "on_tool_end" || event === "on_tool_error") onEvent?.({ type: "tool_completed", tool: name });
+          } else if (part[0] === "custom") {
+            // Written by the search tool while it runs.
+            const travel = travelSnapshotSchema.safeParse(part[1]);
+            if (travel.success) onEvent?.({ type: "flight_results", travel: travel.data });
+          } else {
+            // The answer is the model's last message that asks for no further tool call.
+            const message = (part[1].model_request?.messages as BaseMessage[] | undefined)?.at(-1);
+            if (message && !hasToolCalls(message)) reply = message.text;
           }
-        } else if (part[0] === "tools") {
-          // Only the tool's name is reported: no arguments and no raw output.
-          const { event, name } = part[1];
-          if (event === "on_tool_start") onEvent?.({ type: "tool_started", tool: name });
-          else if (event === "on_tool_end" || event === "on_tool_error") onEvent?.({ type: "tool_completed", tool: name });
-        } else if (part[0] === "custom") {
-          // Written by the search tool while it runs.
-          const travel = travelSnapshotSchema.safeParse(part[1]);
-          if (travel.success) onEvent?.({ type: "flight_results", travel: travel.data });
-        } else {
-          // The answer is the model's last message that asks for no further tool call.
-          const message = (part[1].model_request?.messages as BaseMessage[] | undefined)?.at(-1);
-          if (message && !hasToolCalls(message)) reply = message.text;
         }
+        // A cancel that came with the last event finds the stream already finished.
+        signal?.throwIfAborted();
+      } catch (err) {
+        if (!signal?.aborted) throw err;
+        await rollback(threadId, before, trace);
+        throw signal.reason;
       }
 
       reply = reply.trim();

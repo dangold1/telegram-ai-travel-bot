@@ -3,9 +3,10 @@ export type TypingIndicatorProps = {
   label?: string;
 };
 
+/** The one progress element: the label changes inside it, so each phase is announced once. */
 export function TypingIndicator({ label = "Thinking…" }: TypingIndicatorProps) {
   return (
-    <div role="status" className="flex items-center gap-2 px-1 text-sm text-stone-600">
+    <div role="status" aria-live="polite" className="flex items-center gap-2 px-1 text-sm text-stone-600">
       <span aria-hidden="true" className="flex gap-1">
         {[0, 150, 300].map((delay) => (
           <span

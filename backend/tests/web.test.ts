@@ -10,7 +10,7 @@ import { createConversationRepository } from "../src/conversations/conversation.
 import { createConversationService } from "../src/conversations/conversation.service.js";
 import { createMessageRepository } from "../src/conversations/message.repository.js";
 import type { Db } from "../src/db/pool.js";
-import { createTestDb, silentLogger, stubRunner } from "./helpers.js";
+import { createTestDb, deferred, silentLogger, stubRunner } from "./helpers.js";
 
 const brokenDb: Db = { query: () => Promise.reject(new Error("connection refused")) };
 
@@ -69,8 +69,9 @@ function browser(app: Awaited<ReturnType<typeof setup>>["app"]) {
   };
 }
 
-async function readEvents(res: Response): Promise<{ event: string; data: any }[]> {
-  const text = await res.text();
+type StreamedEvent = { event: string; data: any };
+
+function parseEvents(text: string): StreamedEvent[] {
   return text
     .split("\n\n")
     .filter((block) => block.trim() !== "")
@@ -80,6 +81,44 @@ async function readEvents(res: Response): Promise<{ event: string; data: any }[]
       const data = lines.find((l) => l.startsWith("data: "))!.slice("data: ".length);
       return { event, data: JSON.parse(data) };
     });
+}
+
+async function readEvents(res: Response): Promise<StreamedEvent[]> {
+  return parseEvents(await res.text());
+}
+
+/** Reads an event stream while it is still open. */
+function openStream(res: Response) {
+  const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+  const events: StreamedEvent[] = [];
+  let buffer = "";
+  /** Reads one more chunk; false once the stream has ended. */
+  const readMore = async () => {
+    const { value, done } = await reader.read();
+    if (done) return false;
+    buffer += value;
+    const complete = buffer.lastIndexOf("\n\n");
+    if (complete >= 0) {
+      events.push(...parseEvents(buffer.slice(0, complete)));
+      buffer = buffer.slice(complete + 2);
+    }
+    return true;
+  };
+  return {
+    /** Waits for the first event named `name`. */
+    async until(name: string): Promise<StreamedEvent> {
+      for (;;) {
+        const found = events.find((e) => e.event === name);
+        if (found) return found;
+        if (!(await readMore())) throw new Error(`The stream ended without ${name}.`);
+      }
+    },
+    /** Every event, once the stream has ended. */
+    async all(): Promise<StreamedEvent[]> {
+      while (await readMore());
+      return events;
+    },
+  };
 }
 
 describe("GET /healthz", () => {
@@ -123,14 +162,14 @@ describe("web conversations", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/event-stream");
     const events = await readEvents(res);
-    expect(events.map((e) => e.event)).toEqual(["agent_started", "completed"]);
-    expect(events[1]!.data.content).toBe("Here are your flights.");
+    expect(events.map((e) => e.event)).toEqual(["agent_started", "progress", "completed"]);
+    expect(events[2]!.data.content).toBe("Here are your flights.");
 
     const history = (await (await user.request("GET", `/api/conversations/${id}/messages`)).json()) as any;
     expect(history.conversationId).toBe(id);
     expect(history.messages.map((m: any) => [m.id, m.role, m.content, m.status])).toEqual([
       [clientRequestId, "user", "Find me a flight", "completed"],
-      [events[1]!.data.messageId, "assistant", "Here are your flights.", "completed"],
+      [events[2]!.data.messageId, "assistant", "Here are your flights.", "completed"],
     ]);
     expect(Number.isNaN(Date.parse(history.messages[0].createdAt))).toBe(false);
   });
@@ -154,18 +193,116 @@ describe("web conversations", () => {
 
     expect(events.map((e) => e.event)).toEqual([
       "agent_started",
+      "progress",
       "tool_started",
+      "progress",
       "flight_results",
       "tool_completed",
+      "progress",
       "token",
       "token",
       "completed",
     ]);
     // Only the tool's name leaves the server: no arguments, no model reasoning.
-    expect(events[1]!.data).toEqual({ tool: "search_flights" });
-    expect(events[2]!.data).toEqual({ travel });
-    expect(events[4]!.data).toEqual({ delta: "I found " });
-    expect(events[6]!.data.content).toBe("I found two flights.");
+    expect(events[2]!.data).toEqual({ tool: "search_flights" });
+    expect(events[4]!.data).toEqual({ travel });
+    expect(events[7]!.data).toEqual({ delta: "I found " });
+    expect(events[9]!.data.content).toBe("I found two flights.");
+  });
+
+  it("streams progress phases between the run's events", async () => {
+    const { app } = await setup([
+      async (_input, onEvent) => {
+        onEvent?.({ type: "tool_started", tool: "search_flights" });
+        onEvent?.({ type: "tool_completed", tool: "search_flights" });
+        onEvent?.({ type: "token", delta: "Done." });
+        return "Done.";
+      },
+    ]);
+    const user = browser(app);
+    const id = await user.createConversation();
+
+    const events = await readEvents(await user.send(id, "Up to $500, direct"));
+
+    expect(events.map((e) => (e.event === "progress" ? `progress ${e.data.phase}` : e.event))).toEqual([
+      "agent_started",
+      "progress thinking",
+      "tool_started",
+      "progress searching_flights",
+      "tool_completed",
+      "progress preparing_results",
+      "token",
+      "completed",
+    ]);
+  });
+
+  it("cancels a run by its ID and ends the stream with cancelled", async () => {
+    const { app } = await setup([
+      (input) => new Promise((_resolve, reject) => input.signal!.addEventListener("abort", () => reject(input.signal!.reason))),
+    ]);
+    const user = browser(app);
+    const id = await user.createConversation();
+    const clientRequestId = randomUUID();
+    const stream = openStream(await user.send(id, "Find me a flight", clientRequestId));
+    const { runId } = (await stream.until("agent_started")).data;
+
+    const res = await user.request("POST", `/api/conversations/${id}/runs/${runId}/cancel`);
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: "cancelled", runId });
+    expect((await stream.all()).at(-1)).toEqual({ event: "cancelled", data: { runId } });
+    const history = (await (await user.request("GET", `/api/conversations/${id}/messages`)).json()) as any;
+    expect(history.messages.map((m: any) => [m.id, m.role, m.status])).toEqual([[clientRequestId, "user", "cancelled"]]);
+  });
+
+  it("answers not_active for a finished or unknown run", async () => {
+    const { app } = await setup(["Here you go."]);
+    const user = browser(app);
+    const id = await user.createConversation();
+    const events = await readEvents(await user.send(id, "Find me a flight"));
+    const runId = events.find((e) => e.event === "agent_started")!.data.runId;
+
+    for (const run of [runId, randomUUID()]) {
+      const res = await user.request("POST", `/api/conversations/${id}/runs/${run}/cancel`);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ status: "not_active" });
+    }
+  });
+
+  it("hides another session's run", async () => {
+    const gate = deferred<string>();
+    const { app } = await setup([() => gate.promise]);
+    const alice = browser(app);
+    const mallory = browser(app);
+    const id = await alice.createConversation();
+    await mallory.createConversation();
+    const stream = openStream(await alice.send(id, "Find me a flight"));
+    const { runId } = (await stream.until("agent_started")).data;
+
+    const res = await mallory.request("POST", `/api/conversations/${id}/runs/${runId}/cancel`);
+
+    expect(res.status).toBe(404);
+    expect(((await res.json()) as any).error.code).toBe("not_found");
+    gate.resolve("Here you go.");
+    expect((await stream.all()).at(-1)).toMatchObject({ event: "completed", data: { content: "Here you go." } });
+  });
+
+  it("keeps the run going when the browser disconnects", async () => {
+    const gate = deferred<string>();
+    const { app, runner, service } = await setup([() => gate.promise]);
+    const processing = vi.spyOn(service, "processMessage");
+    const user = browser(app);
+    const id = await user.createConversation();
+    const res = await user.send(id, "Find me a flight");
+    await vi.waitFor(() => expect(runner.calls).toHaveLength(1));
+
+    await res.body!.cancel();
+    gate.resolve("Here you go.");
+
+    expect(await processing.mock.results[0]!.value).toMatchObject({ status: "completed", content: "Here you go." });
+    const history = (await (await user.request("GET", `/api/conversations/${id}/messages`)).json()) as any;
+    expect(history.messages.map((m: any) => `${m.role}:${m.status}`)).toEqual(["user:completed", "assistant:completed"]);
+    expect(runner.calls[0]!.signal!.aborted).toBe(false);
   });
 
   it("returns the travel state, null before the first search", async () => {
