@@ -69,7 +69,7 @@ Keep the frontend deliberately small. No Redux, state library or server-state fr
     -   New conversation action.
 2.  **Travel context summary**
     -   Hidden until the first search.
-    -   One compact line: route, departure date, return date if any, budget and stop preference.
+    -   One compact line: route, departure date, return date if any, budget, stop preference and `Business` for a business-class search.
 3.  **Conversation history**
     -   User and assistant messages in chronological order, with a clear visual difference between roles.
     -   Readable line wrapping; assistant text is rendered as plain text.
@@ -78,9 +78,9 @@ Keep the frontend deliberately small. No Redux, state library or server-state fr
 4.  **Flight results**
     -   Cards for the latest search, shown below the conversation history.
     -   Grouped as `Outbound` and `Return` when the search has a return date.
-    -   Each card shows airline and flight number, departure and arrival times, duration, number of stops, and price with currency.
+    -   Each card shows airline and flight number, departure and arrival times, duration, number of stops with the layover airports ("1 stop via IST"), the aircraft, "Checked bag included" or "No checked bag", and price with currency. A business fare carries a `Business` label.
     -   Comparison cues: `Cheapest`, `Fastest` and `Fewest stops` badges, computed in the browser from the listed options. Deeper comparison is asked in the chat.
-    -   Empty states: "No flights match these filters" with the cheapest available price when provided, and "This route is not available" with the supported cities.
+    -   Empty states: "No flights match these filters" with the cheapest available price when provided, and "This route is not available" with "Flights from {origin} go to: …" when the origin is known (`destinationsFromOrigin`), or the supported cities otherwise.
 5.  **Composer**
     -   Multiline text input and Send button.
     -   Enter sends; Shift+Enter inserts a newline.
@@ -119,7 +119,9 @@ Keep the frontend deliberately small. No Redux, state library or server-state fr
 │  ┌──────────────────────────┐ ┌────────────────────────┐ │
 │  │ El Al LY315   [Cheapest] │ │ British Airways BA164  │ │
 │  │ 08:10 → 11:40 · 5h 30m   │ │ 16:25 → 19:50 · 5h 25m │ │
-│  │ Direct          $420 USD │ │ Direct  [Fastest] $480 │ │
+│  │ Direct                   │ │ Direct       [Fastest] │ │
+│  │ Boeing 787-8             │ │ Airbus A321neo         │ │
+│  │ Checked bag     $420 USD │ │ Checked bag   $480 USD │ │
 │  └──────────────────────────┘ └────────────────────────┘ │
 │                                                          │
 │  [Searching flights…]                                    │
@@ -200,7 +202,7 @@ export type ChatError = {
 
 ### 5.2 Travel models
 
-These mirror the backend contract (document 01, section 4.3). They are plain API types, kept in sync by hand in the MVP.
+These are the backend contract (document 01, section 4.3). The frontend imports the types from the `shared` workspace package (`@app/shared/contract`), type-only, so nothing is copied and no validation code reaches the bundle. Date and time formatting comes from the same package (`@app/shared/time`).
 
 ``` ts
 export type TravelContext = {
@@ -211,6 +213,7 @@ export type TravelContext = {
   maxBudget?: number;
   currency: "USD";
   maxStops?: 0 | 1 | 2;
+  cabin: "economy" | "business";
 };
 
 export type FlightOption = {
@@ -223,6 +226,10 @@ export type FlightOption = {
   arrivalTime: string;     // local ISO date-time
   durationMinutes: number;
   stops: number;
+  layovers: { city: string; code: string; minutes: number }[];
+  aircraft: string;
+  cabin: "economy" | "business";
+  checkedBag: boolean;
   price: number;
   currency: "USD";
 };
@@ -234,6 +241,7 @@ export type TravelSnapshot = {
   inbound: FlightOption[];
   cheapestAvailablePrice?: number;
   supportedCities?: string[];
+  destinationsFromOrigin?: string[];
   searchedAt: string;
 };
 
@@ -434,7 +442,8 @@ The server derives the owner from the Web session cookie. The browser never send
       "departureDate": "2026-12-07",
       "maxBudget": 600,
       "currency": "USD",
-      "maxStops": 0
+      "maxStops": 0,
+      "cabin": "economy"
     },
     "status": "ok",
     "outbound": [
@@ -448,6 +457,10 @@ The server derives the owner from the Web session cookie. The browser never send
         "arrivalTime": "2026-12-07T11:40",
         "durationMinutes": 330,
         "stops": 0,
+        "layovers": [],
+        "aircraft": "Boeing 787-8",
+        "cabin": "economy",
+        "checkedBag": true,
         "price": 420,
         "currency": "USD"
       }
@@ -483,7 +496,7 @@ Events:
 | `tool_started` | `{ tool }` | Show `Searching flights…` |
 | `tool_completed` | `{ tool }` | Clear the tool progress label |
 | `flight_results` | `{ travel }` | Update the summary and the flight cards |
-| `token` | `{ delta }` | Append to the streaming reply |
+| `token` | `{ delta, restart? }` | Append to the streaming reply. With `restart: true` the answer was started again (a retry or the fallback model): drop the text shown so far, then append |
 | `completed` | `{ messageId, content }` | Finalize the assistant message |
 | `error` | `{ code, message, retryable }` | Show the error banner, keep the draft |
 
@@ -509,7 +522,9 @@ event: completed
 data: {"messageId":"message-4","content":"With a $600 budget there are three direct options..."}
 ```
 
-The only guaranteed events are `agent_started` followed by `completed` or `error`. The client must work when no `token`, tool or `flight_results` event arrives: `completed` carries the full reply.
+The only guaranteed event is the last one, `completed` or `error`. A run that starts sends `agent_started` first; a request answered without a run (a repeated request, `in_progress`) does not. The client must work when no `token`, tool or `flight_results` event arrives: `completed` carries the full reply.
+
+The reply text does not list the flights: the Web adapter tells the agent that this chat shows flight cards, so the assistant summarizes what matched and what stands out, and the cards carry the details (document 01, section 4.5).
 
 The client must:
 
@@ -517,7 +532,8 @@ The client must:
 -   Parse SSE frames safely across chunk boundaries.
 -   Treat a stream that closes without a terminal event as a retryable error.
 -   Use `completed.content` as the final text and avoid appending a duplicate assistant message.
--   Use `fetch` with a `ReadableStream` reader. Native `EventSource` cannot send a POST body.
+-   Use `fetch` with a `ReadableStream` reader. Native `EventSource` cannot send a POST body. The stream is parsed with `eventsource-parser`.
+-   An `in_progress` error is retryable: once the earlier run has finished, Retry returns its stored reply.
 
 ------------------------------------------------------------------------
 
@@ -560,7 +576,7 @@ Test:
 4.  `completed` finalizes the assistant message, also when no token event arrived.
 5.  An SSE error shows the error state, preserves the user's draft, and Retry reuses the same `clientRequestId`.
 6.  A previous conversation loads its messages in chronological order.
-7.  A `flight_results` event renders the travel summary and one card per option with airline, times, duration, stops and price.
+7.  A `flight_results` event renders the travel summary and one card per option with airline, times, duration, stops with layover airports, aircraft, checked bag and price.
 8.  `no_results` and `unsupported_route` render their empty states.
 9.  Reopening a conversation restores the summary and cards from the travel endpoint.
 10. A new conversation resets the transcript, the summary and the cards.

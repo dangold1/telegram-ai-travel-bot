@@ -33,21 +33,24 @@ It is a **single deployable backend service**, not a microservice system.
 | Area | Technology | Decision |
 |---|---|---|
 | Language | TypeScript 7 (ESM, `nodenext`) | One language across frontend and backend |
-| Runtime | Node.js 22 | One long-running process |
+| Runtime | Node.js 22.18 or later | One long-running process; runs the `shared` package's TypeScript sources directly |
 | Package manager | npm Workspaces | Simple monorepo |
 | Frontend | React + Vite | Lightweight Web chat |
 | Styling | Tailwind CSS + selective shadcn/ui | Fast UI implementation |
 | Backend | Hono 4 + `@hono/node-server` 2 | REST, SSE and webhook in one server |
 | Agent API | `langchain` 1.6 --- `createAgent` | Simple Agent interface |
 | Agent runtime | `@langchain/langgraph` 1.7 | State, execution loop, streaming |
-| LLM | Gemini through Google AI Studio | Configurable model ID |
+| LLM | Gemini through Google AI Studio | `gemini-3.5-flash-lite` (configurable, chosen for reply time); any other configured model gets `gemini-3.5-flash-lite` as its fallback (in code) |
 | Gemini adapter | `@langchain/google` 0.2 (`ChatGoogle`), `@langchain/core` 1.5 | LangChain model integration |
 | Tool schemas | `zod` 4 | Validate model-generated arguments and API input |
 | Database | Neon PostgreSQL | Managed cloud PostgreSQL |
 | Agent persistence | `@langchain/langgraph-checkpoint-postgres` 1.2 | `PostgresSaver` |
 | Database driver | `pg` 8 | Application queries and connection pool |
-| Telegram | `grammy` 1.48 + Telegram Bot API | Real messaging integration |
-| Web transport | REST + SSE | Message submission and streamed response |
+| Telegram | `grammy` 1.48 + `@grammyjs/auto-retry` 2 + Telegram Bot API | Real messaging integration, delivery retries |
+| Web transport | REST + SSE, `eventsource-parser` 4 in the browser | Message submission and streamed response |
+| Web adapter | `hono-rate-limiter` 0.5, `@hono/zod-validator` 0.9, `hono/request-id` | Rate limit, body validation, request ID |
+| Shared code | `shared` workspace package (`@app/shared`), source-only | API contract and time helpers for both sides |
+| Dates and times | `moment` 2.31 | All calendar and formatting code, in `shared/src/time.ts` |
 | Tests | Vitest 5 + React Testing Library, PGlite (tests only) | Focused tests without a network |
 | Provisioning | Neon CLI 9 | Link the project and pull connection strings |
 | Hosting | Render Web Service | Deploy the Node application |
@@ -101,6 +104,10 @@ navan-travel-assistant/
 │   │   ├── middleware/
 │   │   └── observability/
 │   └── tests/
+├── shared/
+│   └── src/
+│       ├── contract.ts
+│       └── time.ts
 ├── docs/
 ├── .env.example
 ├── .gitignore
@@ -228,7 +235,7 @@ One Neon PostgreSQL database with separate responsibilities:
 |---|---|---|
 | `conversations` | Owner, channel and thread mapping | Application |
 | `messages` | Canonical transcript for the Web UI | Application |
-| `processed_telegram_updates` | Telegram webhook deduplication (operational) | Application |
+| `processed_telegram_updates` | Telegram webhook deduplication and reply delivery state (operational) | Application |
 | LangGraph checkpoint tables | Agent state: thread messages, tool results, travel context, checkpoints | `PostgresSaver` |
 
 ``` text
@@ -243,10 +250,20 @@ updated_at  timestamptz                created_at       timestamptz
 
 processed_telegram_updates             LangGraph checkpoint tables (owned by PostgresSaver)
 --------------------------             ----------------------------------------------------
-update_id   bigint PK                  checkpoints, checkpoint_blobs, checkpoint_writes,
-status      text                       checkpoint_migrations
-created_at  timestamptz                keyed by thread_id; no foreign key to application tables
+update_id         bigint PK            checkpoints, checkpoint_blobs, checkpoint_writes,
+status            text  processing|    checkpoint_migrations
+                  completed|retrying|  keyed by thread_id; no foreign key to application tables
+                  failed
+created_at        timestamptz
+chat_id           bigint
+reply_message_id  uuid FK -> messages.id (set null)
+delivered_chunks  int
+attempts          int
+next_attempt_at   timestamptz
+last_error        text  category only
 ```
+
+A reply whose delivery failed for a reason that may pass is sent again from `messages` through `reply_message_id`, without running the Agent (see `docs/01-backend-agent-spec.md` §9.3).
 
 Rules:
 
@@ -287,7 +304,7 @@ DATABASE_URL_UNPOOLED=
 
 # Gemini / Google AI Studio
 GOOGLE_API_KEY=
-GEMINI_MODEL=
+GEMINI_MODEL=gemini-3.5-flash-lite
 
 # Telegram
 TELEGRAM_BOT_TOKEN=
@@ -319,7 +336,7 @@ Rules:
 
 ### 7.1 Prerequisites
 
--   Node.js 22 and npm.
+-   Node.js 22.18 or later and npm.
 -   A Google AI Studio API key.
 -   A Telegram bot token from BotFather.
 -   A Neon PostgreSQL project, and the Neon CLI.
@@ -352,7 +369,7 @@ Root scripts:
     "build": "npm run build -w frontend && npm run build -w backend",
     "start": "npm run start -w backend",
     "test": "npm run test -w backend && npm run test -w frontend",
-    "typecheck": "npm run typecheck -w backend && npm run typecheck -w frontend"
+    "typecheck": "npm run typecheck -w shared && npm run typecheck -w backend && npm run typecheck -w frontend"
   }
 }
 ```
@@ -414,13 +431,13 @@ Details are in document 01, section 9. Summary:
 
 | Concern | Decision |
 |---|---|
-| LLM timeout | 30 s per Agent run (`LLM_TIMEOUT_MS`) |
+| LLM timeout | 30 s per Agent run (`LLM_TIMEOUT_MS`); 10 s per call of the main model before the fallback answers |
 | LLM retry | Up to 2 retries for transient failures, backoff with jitter, honors `Retry-After`; never for invalid requests or authentication failures |
 | Quota exhausted | Clear temporary-unavailability message; the user retries |
-| Model fallback | None, unless a second provider is actually configured and tested |
+| Model fallback | A failed model call is answered by `gemini-3.5-flash-lite` (same provider and key). Not active while `GEMINI_MODEL` is `gemini-3.5-flash-lite` itself: then only the retries apply |
 | Tool failure | Safe structured error to the Agent; no results and unsupported routes are normal outcomes |
 | Tool retry | Not needed for in-memory data; reserved for a real provider's transient errors |
-| Telegram delivery | Bounded retries of the stored reply; never reruns the Agent |
+| Telegram delivery | Bounded retries of the stored reply after a rate limit or a Telegram server error; never reruns the Agent |
 | Duplicate updates | Telegram `update_id` stored in PostgreSQL |
 | Safe retry on Web | The client's request ID is the user message ID, so a retry never creates a second message |
 | Concurrency | One run at a time per conversation; conversations independent |
@@ -554,7 +571,7 @@ Web message → Hono → Conversation Service → LangGraph Agent → Gemini
 
 -   **Goal:** The assistant actually plans flights.
 -   **Scope:** travel context types and state, sample flight dataset, `search_flights` with Zod validation and backend rules, clarification and follow-up behavior in the prompt.
--   **Files and components:** `agent/travel.ts`, `agent/tools/sampleFlights.ts`, `agent/tools/searchFlights.ts`, `agent/prompt.ts`.
+-   **Files and components:** `shared/src/contract.ts`, `agent/tools/sampleFlights.ts`, `agent/tools/searchFlights.ts`, `agent/prompt.ts`.
 -   **Dependencies:** Phase 3.
 -   **Deliverables:** the tool, the dataset, the `travel` state value, the final system prompt.
 -   **Acceptance criteria:** search rules tested as a pure function (filtering, sorting, dates, unsupported route, no results); with a scripted model the reference scenario produces a second search that keeps the route and date and changes the budget; a tool exception yields a safe reply.
@@ -574,7 +591,7 @@ Web message → Hono → Conversation Service → LangGraph Agent → Gemini
 
 -   **Goal:** Both channels reach the same service. Milestones M1 and M2.
 -   **Scope:** Hono REST endpoints, anonymous signed session, the message endpoint as an event stream with terminal events, the travel endpoint, grammY webhook adapter with secret validation, deduplication, private-chat rule, typing and final delivery.
--   **Files and components:** `app.ts`, `server.ts`, `channels/web.routes.ts`, `channels/telegram.webhook.ts`, `middleware/web-session.ts`, `middleware/rate-limit.ts`.
+-   **Files and components:** `app.ts`, `server.ts`, `channels/web.routes.ts`, `channels/telegram.webhook.ts`, `channels/adapter.ts`, `middleware/web-session.ts`.
 -   **Dependencies:** Phase 5.
 -   **Deliverables:** the API in document 01 section 7; a running server; a registered webhook through a local tunnel.
 -   **Acceptance criteria:** M1 with `curl`: create a conversation, send the reference scenario, receive real results, read them back from the transcript and the travel endpoint. M2: the same scenario in a Telegram Direct Message. A second Web session cannot access the first one's conversation.

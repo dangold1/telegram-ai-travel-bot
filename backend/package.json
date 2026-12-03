@@ -1,0 +1,36 @@
+{
+  "name": "backend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch --env-file-if-exists=../.env src/server.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node --env-file-if-exists=../.env dist/server.js",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@app/shared": "*",
+    "@grammyjs/auto-retry": "^2.0.2",
+    "@hono/node-server": "^2.1.11",
+    "@hono/zod-validator": "^0.9.1",
+    "@langchain/core": "^1.5.1",
+    "@langchain/google": "^0.2.18",
+    "@langchain/langgraph": "^1.7.6",
+    "@langchain/langgraph-checkpoint-postgres": "^1.2.0",
+    "grammy": "^1.48.0",
+    "hono": "^4.13.23",
+    "hono-rate-limiter": "^0.5.4",
+    "langchain": "^1.6.9",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
