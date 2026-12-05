@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CITIES, LAYOVER_AIRPORTS, LOW_COST, sampleFlights } from "../src/agent/tools/sampleFlights.js";
+import { CITIES, handCatalog, LAYOVER_AIRPORTS, LOW_COST, normalizeName, sampleFlights } from "../src/agent/tools/sampleFlights.js";
 import { runFlightSearch } from "../src/agent/tools/searchFlights.js";
 import { searchFlightsSchema, type InvalidSearch, type TravelSnapshot } from "@app/shared/contract";
 
@@ -195,15 +195,20 @@ describe("runFlightSearch", () => {
     expect(found({ maxBudget: 100, cabin: "business" }).cheapestAvailablePrice).toBe(1090);
   });
 
-  it("reports an unknown city with the supported cities and the destinations from the origin", () => {
-    const result = found({ destination: "Tokyo" });
+  it("reports an unknown city with the best-served destinations from the origin, not the whole city list", () => {
+    const result = found({ destination: "Atlantis" });
     expect(result.status).toBe("unsupported_route");
     expect(result.outbound).toEqual([]);
-    expect(result.supportedCities).toEqual(ALL_CITIES);
-    expect(result.destinationsFromOrigin).toEqual(ALL_CITIES.filter((c) => c !== "Tel Aviv"));
-    expect(result.context.destination).toBe("Tokyo");
+    // With a city in every country the full list would cost thousands of tokens on every later turn.
+    expect(result.supportedCities).toBeUndefined();
+    expect(result.destinationsFromOrigin!.length).toBeGreaterThan(0);
+    expect(result.destinationsFromOrigin!.length).toBeLessThanOrEqual(12);
+    for (const city of result.destinationsFromOrigin!) {
+      expect(found({ destination: city, departureDate: "2027-03-01" }).status, city).not.toBe("unsupported_route");
+    }
+    expect(result.context.destination).toBe("Atlantis");
 
-    const unknownOrigin = found({ origin: "Tokyo" });
+    const unknownOrigin = found({ origin: "Atlantis" });
     expect(unknownOrigin.status).toBe("unsupported_route");
     expect(unknownOrigin.destinationsFromOrigin).toBeUndefined();
   });
@@ -212,8 +217,92 @@ describe("runFlightSearch", () => {
     const result = found({ origin: "Rome", destination: "San Francisco" });
     expect(result.status).toBe("unsupported_route");
     expect(result.context).toMatchObject({ origin: "Rome", destination: "San Francisco" });
-    expect(result.supportedCities).toEqual(ALL_CITIES);
-    expect(result.destinationsFromOrigin).toEqual(["Tel Aviv", "Paris"]);
+    expect(result.supportedCities).toBeUndefined();
+    expect(result.destinationsFromOrigin!.length).toBeLessThanOrEqual(12);
+    for (const city of result.destinationsFromOrigin!) {
+      expect(found({ origin: "Rome", destination: city, departureDate: "2027-03-01" }).status, city).not.toBe("unsupported_route");
+    }
+  });
+
+  it("offers real nonstop and one-stop routes beyond the hand-written cities", () => {
+    const monday = { departureDate: "2026-12-14" };
+    expect(found({ ...monday, origin: "Singapore", destination: "Sydney" }).outbound).toContainEqual(
+      expect.objectContaining({ flightNumber: "BA1441", airline: "British Airways", stops: 0 }),
+    );
+    expect(found({ ...monday, origin: "Nairobi", destination: "Lima" }).outbound).toContainEqual(
+      expect.objectContaining({ flightNumber: "KL6203", airline: "KLM", stops: 1, layovers: [expect.objectContaining({ code: "AMS", city: "Amsterdam" })] }),
+    );
+    expect(found({ ...monday, origin: "Tel Aviv", destination: "Bangkok", cabin: "business" }).outbound).toContainEqual(
+      expect.objectContaining({ airline: "El Al", stops: 0, cabin: "business" }),
+    );
+  });
+
+  it("leaves out routes that no longer fly: Ukraine's closed airspace and the Russia–EU bans", () => {
+    const monday = { departureDate: "2026-12-14" };
+    expect(found({ ...monday, origin: "Kyiv", destination: "Warsaw" }).status).toBe("unsupported_route");
+    const moscowParis = found({ ...monday, origin: "Moscow", destination: "Paris" });
+    expect(moscowParis.status).toBe("ok");
+    for (const flight of moscowParis.outbound) {
+      expect(flight.stops, flight.flightNumber).toBe(1);
+      expect(["SVO", "CDG"]).not.toContain(flight.layovers[0]!.code);
+    }
+  });
+
+  it("covers one main airport per country, found by city, country or airport code", () => {
+    const tokyo = found({ destination: "Tokyo", departureDate: "2027-03-01" });
+    expect(tokyo.context.destination).toBe("Tokyo");
+    expect(found({ destination: "Japan", departureDate: "2027-03-01" }).context.destination).toBe("Tokyo");
+    expect(found({ destination: "NRT", departureDate: "2027-03-01" }).context.destination).toBe("Tokyo");
+    expect(found({ origin: "Kenya", destination: "Brazil", departureDate: "2027-03-01" }).context).toMatchObject({
+      origin: "Nairobi",
+      destination: "Sao Paulo",
+    });
+  });
+
+  it("finds the hand-written cities by their country too", () => {
+    const destinationOf = (destination: string) => found({ origin: "Tokyo", destination, departureDate: "2027-03-01" }).context.destination;
+    expect(destinationOf("Israel")).toBe("Tel Aviv");
+    expect(destinationOf("France")).toBe("Paris");
+    expect(destinationOf("USA")).toBe("New York");
+    expect(destinationOf("United States")).toBe("New York");
+    expect(destinationOf("UK")).toBe("London");
+    expect(destinationOf("UAE")).toBe("Dubai");
+    expect(found({ origin: "Tel Aviv", destination: "France" }).status).toBe("ok");
+  });
+
+  it("tells a city name from an airport code that reads the same", () => {
+    // Sal (Cape Verde) and San Salvador's code SAL normalize to the same text.
+    const salIsland = CITIES.find((c) => c.code === "SID")!;
+    expect(found({ destination: "Sal", departureDate: "2027-03-01" }).context.destination).toBe(salIsland.city);
+    expect(found({ destination: "SAL", departureDate: "2027-03-01" }).context.destination).toBe("San Salvador");
+    expect(found({ destination: "tlv", origin: "London" }).context.destination).toBe("Tel Aviv");
+  });
+
+  it("flies nowhere into closed airports: Tripoli uses Mitiga, Sudan Port Sudan, Yemen Aden", () => {
+    expect(CITIES.find((c) => c.code === "MJI")?.city).toBe("Tripoli");
+    expect(found({ origin: "Istanbul", destination: "Sudan", departureDate: "2027-03-01" }).context.destination).toBe("Port Sudan");
+    expect(found({ origin: "Istanbul", destination: "Yemen", departureDate: "2027-03-01" }).context.destination).toBe("Aden");
+    for (const f of sampleFlights) {
+      for (const code of [f.originCode, f.destinationCode, ...f.via.map(([c]) => c)]) {
+        expect(["TIP", "KRT", "SAH"], f.flightNumber).not.toContain(code);
+      }
+    }
+  });
+
+  it("offers no trips between Israel and the countries Israelis cannot travel to", () => {
+    const blocked = ["Iran", "Iraq", "Lebanon", "Yemen", "Libya", "Kuwait", "Saudi Arabia", "Afghanistan", "Pakistan", "Algeria", "Bangladesh", "Brunei", "Malaysia"];
+    const blockedCodes = new Set<string>();
+    for (const country of blocked) {
+      const city = CITIES.find((c) => c.aliases.includes(country));
+      if (!city) continue;
+      blockedCodes.add(city.code);
+      expect(found({ origin: "Tel Aviv", destination: country, departureDate: "2027-03-01" }).status, country).toBe("unsupported_route");
+      expect(found({ origin: country, destination: "Tel Aviv", departureDate: "2027-03-01" }).status, country).toBe("unsupported_route");
+    }
+    expect(blockedCodes.size).toBeGreaterThanOrEqual(10);
+    for (const f of sampleFlights.filter((f) => f.originCode === "TLV" || f.destinationCode === "TLV")) {
+      for (const [hub] of f.via) expect(blockedCodes.has(hub), `${f.flightNumber} via ${hub}`).toBe(false);
+    }
   });
 
   it("rejects searches that break a rule", () => {
@@ -232,8 +321,78 @@ describe("runFlightSearch", () => {
 });
 
 describe("sample catalog", () => {
-  const routes = [...new Set(sampleFlights.map((f) => `${f.originCode}-${f.destinationCode}`))];
+  const routeOf = (f: { originCode: string; destinationCode: string }) => `${f.originCode}-${f.destinationCode}`;
+  const handRoutes = [...new Set(handCatalog.flights.map(routeOf))];
+  const generated = sampleFlights.slice(handCatalog.flights.length);
+  const generatedRoutes = [...new Set(generated.map(routeOf))];
   const known = new Set([...CITIES.map((c) => c.code), ...Object.keys(LAYOVER_AIRPORTS)]);
+
+  it("covers the world: one main airport per country and real routes between them", () => {
+    expect(CITIES.length).toBeGreaterThanOrEqual(200);
+    expect(sampleFlights.length).toBeGreaterThanOrEqual(25_000);
+    expect(new Set(CITIES.map((c) => c.city)).size).toBe(CITIES.length);
+    expect(new Set(CITIES.map((c) => c.code)).size).toBe(CITIES.length);
+    expect(generated.some((f) => f.via.length === 1)).toBe(true);
+    expect(generated.every((f) => f.via.length <= 1)).toBe(true);
+  });
+
+  it("gives every name, code and alias to one city only, apart from a city name that reads like another's code", () => {
+    const names = new Map<string, string>();
+    const codes = new Map<string, string>();
+    const aliases = new Map<string, string>();
+    for (const c of CITIES) {
+      expect(names.has(normalizeName(c.city)), c.city).toBe(false);
+      names.set(normalizeName(c.city), c.city);
+      expect(codes.has(c.code), c.code).toBe(false);
+      codes.set(c.code, c.city);
+    }
+    for (const c of CITIES) {
+      for (const alias of c.aliases) {
+        const key = normalizeName(alias);
+        expect(names.has(key) && names.get(key) !== c.city, `${alias} of ${c.city}`).toBe(false);
+        expect(aliases.has(key) && aliases.get(key) !== c.city, `${alias} of ${c.city}`).toBe(false);
+        aliases.set(key, c.city);
+      }
+    }
+  });
+
+  it("uses no airline that stopped flying or that the source data names wrongly", () => {
+    const gone = [
+      "Atlant-Soyuz Airlines", "Varig Log", "Cyprus Turkish Airlines", "Estonian Air", "Air Lituanica", "Air Namibia",
+      "TAME", "Onur Air", "Thomas Cook Airlines", "Thomsonfly", "Air Malta", "Air Berlin", "Germanwings", "Transaero Airlines",
+    ];
+    const airlines = new Set(sampleFlights.map((f) => f.airline));
+    for (const name of gone) expect(airlines.has(name), name).toBe(false);
+  });
+
+  it("never generates flights between two of the hand-written cities", () => {
+    const handCodes = new Set(handCatalog.cities.map((c) => c.code));
+    for (const f of generated) {
+      expect(handCodes.has(f.originCode) && handCodes.has(f.destinationCode), routeOf(f)).toBe(false);
+    }
+  });
+
+  it("has durations that match the local times and winter time zones (hand-written rows)", () => {
+    const offset: Record<string, number> = { TLV: 2, LHR: 0, CDG: 1, FRA: 1, AMS: 1, BER: 1, FCO: 1, BCN: 1, DXB: 4, JFK: -5, SFO: -8 };
+    const minutes = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3));
+    for (const f of handCatalog.flights) {
+      const elapsed =
+        minutes(f.arrival) + 1440 * f.arrivalDayOffset - minutes(f.departure) + 60 * (offset[f.originCode]! - offset[f.destinationCode]!);
+      expect(elapsed, f.flightNumber).toBe(f.durationMinutes);
+      expect(f.via.reduce((sum, [, m]) => sum + m, 0), f.flightNumber).toBeLessThan(f.durationMinutes);
+    }
+  });
+
+  it("flies every generated route daily, with a daily full-service flight where one serves it", () => {
+    const byRoute = new Map<string, typeof generated>();
+    for (const f of generated) byRoute.set(routeOf(f), [...(byRoute.get(routeOf(f)) ?? []), f]);
+    for (const [route, flights] of byRoute) {
+      expect(flights.some((f) => !f.days), route).toBe(true);
+      if (flights.some((f) => !LOW_COST.has(f.airline))) {
+        expect(flights.some((f) => !f.days && !LOW_COST.has(f.airline)), route).toBe(true);
+      }
+    }
+  });
 
   it("has unique flight numbers and only known airports", () => {
     const flightNumbers = sampleFlights.map((f) => f.flightNumber);
@@ -249,16 +408,16 @@ describe("sample catalog", () => {
     }
   });
 
-  it("flies from Tel Aviv to every other city and back", () => {
-    for (const city of CITIES.filter((c) => c.code !== "TLV")) {
-      expect(routes).toContain(`TLV-${city.code}`);
-      expect(routes).toContain(`${city.code}-TLV`);
+  it("flies from Tel Aviv to every other hand-written city and back", () => {
+    for (const city of handCatalog.cities.filter((c) => c.code !== "TLV")) {
+      expect(handRoutes).toContain(`TLV-${city.code}`);
+      expect(handRoutes).toContain(`${city.code}-TLV`);
     }
   });
 
-  it("has on every route and weekday two flights or more, one of them a daily full-service flight", () => {
-    for (const route of routes) {
-      const flights = sampleFlights.filter((f) => `${f.originCode}-${f.destinationCode}` === route);
+  it("has on every hand-written route and weekday two flights or more, one of them a daily full-service flight", () => {
+    for (const route of handRoutes) {
+      const flights = handCatalog.flights.filter((f) => routeOf(f) === route);
       expect(flights.some((f) => !f.days && !LOW_COST.has(f.airline)), route).toBe(true);
       for (const weekday of [1, 2, 3, 4, 5, 6, 7] as const) {
         const operating = flights.filter((f) => !f.days || f.days.includes(weekday));
@@ -267,14 +426,23 @@ describe("sample catalog", () => {
     }
   });
 
-  it("finds flights between every two served cities on any date", () => {
-    for (const route of routes) {
+  it("finds flights on every hand-written route, and on a sample of generated routes, on any date", () => {
+    const dates = ["2026-12-03", "2026-12-12", "2026-12-13", "2027-03-01"];
+    for (const route of handRoutes) {
       const [origin, destination] = route.split("-") as [string, string];
-      for (const departureDate of ["2026-12-03", "2026-12-12", "2026-12-13", "2027-03-01"]) {
+      for (const departureDate of dates) {
         for (const cabin of ["economy", "business"] as const) {
           const result = found({ origin, destination, departureDate, cabin });
           expect(result.outbound.length, `${route} on ${departureDate} in ${cabin}`).toBeGreaterThanOrEqual(1);
         }
+      }
+    }
+    const step = Math.max(1, Math.floor(generatedRoutes.length / 300));
+    for (let i = 0; i < generatedRoutes.length; i += step) {
+      const route = generatedRoutes[i]!;
+      const [origin, destination] = route.split("-") as [string, string];
+      for (const departureDate of dates) {
+        expect(found({ origin, destination, departureDate }).outbound.length, `${route} on ${departureDate}`).toBeGreaterThanOrEqual(1);
       }
     }
   });

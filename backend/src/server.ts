@@ -6,12 +6,12 @@ import { createCheckpointer, setupCheckpointer } from "./agent/checkpointer.js";
 import { createModels } from "./agent/model.js";
 import { createApp } from "./app.js";
 import { createTelegramUpdateRepository } from "./channels/telegram.updates.js";
-import { createTelegramChannel, telegramWebhookHandler } from "./channels/telegram.webhook.js";
-import { loadEnv, telegramWebhookUrl } from "./config/env.js";
+import { createTelegramChannel, telegramWebhookHandler, webhookLifecycle } from "./channels/telegram.webhook.js";
+import { loadEnv, startupPolicy, webhookPlan } from "./config/env.js";
 import { createConversationRepository } from "./conversations/conversation.repository.js";
 import { createConversationService } from "./conversations/conversation.service.js";
 import { createMessageRepository } from "./conversations/message.repository.js";
-import { migrate } from "./db/migrate.js";
+import { migrate, pendingMigrations } from "./db/migrate.js";
 import { createPool } from "./db/pool.js";
 import { createLogger, errorFields } from "./observability/logger.js";
 
@@ -21,27 +21,41 @@ const webUiDir = fileURLToPath(new URL("../../frontend/dist", import.meta.url));
 async function main() {
   const env = loadEnv();
   const logger = createLogger(env.LOG_LEVEL);
+  // Local development uses production's database, so only production changes it at startup.
+  const policy = startupPolicy(env);
 
-  // Schema changes run once, over a direct connection: a pooled (PgBouncer) connection is not meant for DDL.
-  const setupPool = createPool(env.DATABASE_URL_UNPOOLED ?? env.DATABASE_URL, logger, 1);
-  try {
-    const applied = await migrate(setupPool);
-    await setupCheckpointer(setupPool);
-    logger.info("database_ready", { migrationsApplied: applied });
-  } finally {
-    await setupPool.end();
+  if (policy.applyMigrations) {
+    // Schema changes run once, over a direct connection: a pooled (PgBouncer) connection is not meant for DDL.
+    const setupPool = createPool(env.DATABASE_URL_UNPOOLED ?? env.DATABASE_URL, logger, 1);
+    try {
+      const applied = await migrate(setupPool);
+      await setupCheckpointer(setupPool);
+      logger.info("database_ready", { migrationsApplied: applied });
+    } finally {
+      await setupPool.end();
+    }
   }
 
   const pool = createPool(env.DATABASE_URL, logger);
+  if (!policy.applyMigrations) {
+    const pending = await pendingMigrations(pool);
+    if (pending.length > 0) {
+      await pool.end();
+      throw new Error(`Pending database migrations: ${pending.join(", ")}. Run npm run db:migrate (it changes the shared database).`);
+    }
+    logger.info("database_checked", { pendingMigrations: 0 });
+  }
   const messages = createMessageRepository(pool);
-
-  // A user message still pending, or a Telegram update still processing, belongs to a run that
-  // died with the previous process.
-  const stale = await messages.failStalePending();
-  if (stale > 0) logger.warn("stale_pending_messages_failed", { count: stale });
   const updates = createTelegramUpdateRepository(pool);
-  const staleUpdates = await updates.failStaleProcessing();
-  if (staleUpdates > 0) logger.warn("stale_telegram_updates_failed", { count: staleUpdates });
+
+  if (policy.cleanUpStale) {
+    // A user message still pending, or a Telegram update still processing, belongs to a run that
+    // died with the previous process.
+    const stale = await messages.failStalePending();
+    if (stale > 0) logger.warn("stale_pending_messages_failed", { count: stale });
+    const staleUpdates = await updates.failStaleProcessing();
+    if (staleUpdates > 0) logger.warn("stale_telegram_updates_failed", { count: staleUpdates });
+  }
 
   const runner = createAgentRunner({
     ...createModels(env),
@@ -63,9 +77,11 @@ async function main() {
     updates,
     logger,
   });
-  // Replies whose delivery failed for a reason that may pass are sent again here and on the
-  // chat's next message. There is no periodic job yet.
-  void telegram.retryDeliveries();
+  // Replies whose delivery failed for a reason that may pass are sent again here (production
+  // only) and on the chat's next message. There is no periodic job yet.
+  if (policy.retryDeliveries) void telegram.retryDeliveries();
+  // Webhook mode only; long polling is never started.
+  const webhooks = webhookLifecycle({ bot: telegram.bot, plan: webhookPlan(env), secret: env.TELEGRAM_WEBHOOK_SECRET, logger });
 
   const app = createApp({
     db: pool,
@@ -79,30 +95,24 @@ async function main() {
   });
   const server = serve({ fetch: app.fetch, port: env.PORT }, () => {
     logger.info("server_started", { port: env.PORT, env: env.NODE_ENV, model: env.GEMINI_MODEL });
-
-    // Webhook mode only; long polling is never started. A bot token has one webhook, so the
-    // instance that registers it is the one that receives Telegram messages.
-    const webhookUrl = telegramWebhookUrl(env);
-    if (webhookUrl) {
-      telegram.bot.api
-        .setWebhook(webhookUrl, {
-          secret_token: env.TELEGRAM_WEBHOOK_SECRET,
-          // Button presses arrive as callback queries.
-          allowed_updates: ["message", "callback_query"],
-        })
-        .then(() => logger.info("telegram_webhook_registered"))
-        .catch((err) => logger.error("telegram_webhook_failed", errorFields(err)));
-    }
+    void webhooks.start();
   });
 
+  // Runs once: a second Ctrl+C, or SIGTERM from a watch-mode restart, does not cut the hand-back short.
+  let stopping = false;
   const shutdown = () => {
+    if (stopping) return;
+    stopping = true;
     logger.info("server_stopping");
-    server.close(() => {
-      void telegram
-        .idle()
-        .then(() => pool.end())
-        .finally(() => process.exit(0));
-    });
+    // Local development hands the bot back to production first; this never throws.
+    void webhooks.stop().then(() =>
+      server.close(() => {
+        void telegram
+          .idle()
+          .then(() => pool.end())
+          .finally(() => process.exit(0));
+      }),
+    );
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);

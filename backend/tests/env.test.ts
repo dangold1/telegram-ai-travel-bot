@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { loadEnv, telegramWebhookUrl } from "../src/config/env.js";
+import { loadEnv, startupPolicy, webhookPlan } from "../src/config/env.js";
 import { createLogger, errorFields } from "../src/observability/logger.js";
 
 const base = {
@@ -49,30 +49,55 @@ describe("loadEnv", () => {
   it("treats an empty webhook URL as unset and rejects a non-https one", () => {
     expect(loadEnv({ ...base, TELEGRAM_WEBHOOK_URL: "" }).TELEGRAM_WEBHOOK_URL).toBeUndefined();
     expect(() => loadEnv({ ...base, TELEGRAM_WEBHOOK_URL: "http://x" })).toThrow(/TELEGRAM_WEBHOOK_URL/);
-    expect(loadEnv({ ...base, TELEGRAM_WEBHOOK_URL: "https://x.example/webhooks/telegram" }).TELEGRAM_WEBHOOK_URL).toBe(
+    const withTunnel = { ...base, TELEGRAM_PRODUCTION_WEBHOOK_URL: "https://bot.onrender.com/webhooks/telegram" };
+    expect(loadEnv({ ...withTunnel, TELEGRAM_WEBHOOK_URL: "https://x.example/webhooks/telegram" }).TELEGRAM_WEBHOOK_URL).toBe(
       "https://x.example/webhooks/telegram",
     );
   });
 });
 
-describe("telegramWebhookUrl", () => {
-  it("uses Render's public URL for the webhook when none is set", () => {
-    expect(telegramWebhookUrl(loadEnv({ ...base, RENDER_EXTERNAL_URL: "https://bot.onrender.com" }))).toBe(
-      "https://bot.onrender.com/webhooks/telegram",
-    );
+describe("webhookPlan", () => {
+  const tunnel = "https://tunnel.example/webhooks/telegram";
+  const production = "https://bot.onrender.com/webhooks/telegram";
+
+  it("uses Render's URL in production and ignores a tunnel URL", () => {
+    const env = loadEnv({ ...base, NODE_ENV: "production", RENDER_EXTERNAL_URL: "https://bot.onrender.com", TELEGRAM_WEBHOOK_URL: tunnel });
+    expect(webhookPlan(env)).toEqual({ register: production });
   });
 
-  it("prefers an explicit webhook URL", () => {
-    const env = loadEnv({
-      ...base,
-      RENDER_EXTERNAL_URL: "https://bot.onrender.com",
-      TELEGRAM_WEBHOOK_URL: "https://tunnel.example/webhooks/telegram",
-    });
-    expect(telegramWebhookUrl(env)).toBe("https://tunnel.example/webhooks/telegram");
+  it("requires Render's URL in production", () => {
+    expect(() => loadEnv({ ...base, NODE_ENV: "production" })).toThrow(/RENDER_EXTERNAL_URL/);
   });
 
-  it("has no webhook URL outside Render", () => {
-    expect(telegramWebhookUrl(loadEnv(base))).toBeUndefined();
+  it("registers the tunnel in development and restores production on exit", () => {
+    const env = loadEnv({ ...base, NODE_ENV: "development", TELEGRAM_WEBHOOK_URL: tunnel, TELEGRAM_PRODUCTION_WEBHOOK_URL: production });
+    expect(webhookPlan(env)).toEqual({ register: tunnel, restoreOnExit: production });
+  });
+
+  it("requires the production URL when a tunnel is set, without echoing values", () => {
+    let message = "";
+    try {
+      loadEnv({ ...base, NODE_ENV: "development", TELEGRAM_WEBHOOK_URL: tunnel });
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toMatch(/TELEGRAM_PRODUCTION_WEBHOOK_URL/);
+    expect(message).not.toContain("secret_1-A");
+  });
+
+  it("registers nothing in development without a tunnel, or in tests", () => {
+    expect(webhookPlan(loadEnv({ ...base, NODE_ENV: "development" }))).toEqual({});
+    expect(webhookPlan(loadEnv({ ...base, NODE_ENV: "test", TELEGRAM_WEBHOOK_URL: tunnel, TELEGRAM_PRODUCTION_WEBHOOK_URL: production }))).toEqual({});
+  });
+});
+
+describe("startupPolicy", () => {
+  it("lets only production migrate, clean up and re-send at startup", () => {
+    const production = loadEnv({ ...base, NODE_ENV: "production", RENDER_EXTERNAL_URL: "https://bot.onrender.com" });
+    expect(startupPolicy(production)).toEqual({ applyMigrations: true, cleanUpStale: true, retryDeliveries: true });
+    for (const NODE_ENV of ["development", "test"]) {
+      expect(startupPolicy(loadEnv({ ...base, NODE_ENV })), NODE_ENV).toEqual({ applyMigrations: false, cleanUpStale: false, retryDeliveries: false });
+    }
   });
 });
 

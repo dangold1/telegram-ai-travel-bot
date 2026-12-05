@@ -3,6 +3,7 @@ import type { AgentEvent, RunPhase, TravelSnapshot } from "@app/shared/contract"
 import { autoRetry } from "@grammyjs/auto-retry";
 import { Bot, GrammyError, webhookCallback, type BotConfig, type Context } from "grammy";
 import type { Handler } from "hono";
+import type { WebhookPlan } from "../config/env.js";
 import type { ConversationService } from "../conversations/conversation.service.js";
 import { errorFields, type Logger } from "../observability/logger.js";
 import { handleMessage, type ChannelAdapter } from "./adapter.js";
@@ -688,5 +689,56 @@ export function telegramWebhookHandler(bot: Bot, secretToken: string): Handler {
     const given = Buffer.from(c.req.header("x-telegram-bot-api-secret-token") ?? "");
     if (given.length !== expected.length || !timingSafeEqual(given, expected)) return c.body(null, 401);
     return handleUpdate(c, next);
+  };
+}
+
+/** Update types the bot receives; button presses arrive as callback queries. */
+export const WEBHOOK_UPDATES = ["message", "callback_query"] as const;
+
+export async function registerWebhook(bot: Bot, url: string, secret: string, signal?: AbortSignal): Promise<void> {
+  // grammY declares its own AbortSignal type; Node's is the same at run time.
+  const apiSignal = signal as Parameters<typeof bot.api.setWebhook>[2];
+  await bot.api.setWebhook(url, { secret_token: secret, allowed_updates: [...WEBHOOK_UPDATES] }, apiSignal);
+}
+
+/**
+ * One bot token has one webhook: `start` takes it for this process and `stop` hands it back to
+ * production when the plan says so. `stop` is bounded, runs once and never throws, so shutdown
+ * always completes; a failed hand-back is logged with the command that repairs it.
+ */
+export function webhookLifecycle(deps: { bot: Bot; plan: WebhookPlan; secret: string; logger: Logger; timeoutMs?: number }) {
+  const { bot, plan, secret, logger } = deps;
+  const timeoutMs = deps.timeoutMs ?? 5000;
+  let stopping: Promise<void> | undefined;
+
+  async function restore(url: string) {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    try {
+      await registerWebhook(bot, url, secret, deadline);
+      logger.info("telegram_webhook_restored", { url });
+    } catch (err) {
+      logger.error("telegram_webhook_restore_failed", {
+        url,
+        ...errorFields(err),
+        ...(deadline.aborted && { timeoutMs }),
+        recovery: "npm run webhook:production",
+      });
+    }
+  }
+
+  return {
+    async start(): Promise<void> {
+      if (!plan.register) return;
+      try {
+        await registerWebhook(bot, plan.register, secret);
+        logger.info("telegram_webhook_registered", { url: plan.register });
+      } catch (err) {
+        logger.error("telegram_webhook_failed", { url: plan.register, ...errorFields(err) });
+      }
+    },
+    stop(): Promise<void> {
+      stopping ??= plan.restoreOnExit ? restore(plan.restoreOnExit) : Promise.resolve();
+      return stopping;
+    },
   };
 }

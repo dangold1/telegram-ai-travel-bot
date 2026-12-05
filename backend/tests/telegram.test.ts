@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { createTelegramUpdateRepository } from "../src/channels/telegram.updates.js";
-import { createTelegramChannel, splitForTelegram, telegramWebhookHandler } from "../src/channels/telegram.webhook.js";
+import { createTelegramChannel, splitForTelegram, telegramWebhookHandler, webhookLifecycle } from "../src/channels/telegram.webhook.js";
 import { createConversationRepository } from "../src/conversations/conversation.repository.js";
 import { createConversationService } from "../src/conversations/conversation.service.js";
 import { createMessageRepository } from "../src/conversations/message.repository.js";
@@ -991,5 +991,77 @@ describe("POST /webhooks/telegram", () => {
     expect(res.status).toBe(200);
     expect(calls[0]!.method).toBe("getMe");
     expect(sent()).toEqual(["Hello from the webhook."]);
+  });
+});
+
+describe("webhook lifecycle", () => {
+  const TUNNEL = "https://tunnel.example/webhooks/telegram";
+  const PRODUCTION = "https://bot.onrender.com/webhooks/telegram";
+  const setWebhooks = (calls: ApiCall[]) => calls.filter((c) => c.method === "setWebhook").map((c) => c.payload);
+
+  it("registers the planned webhook with the secret and the update types", async () => {
+    const { channel, calls } = await setup();
+    const { lines, logger } = logged();
+
+    await webhookLifecycle({ bot: channel.bot, plan: { register: TUNNEL, restoreOnExit: PRODUCTION }, secret: SECRET, logger }).start();
+
+    expect(setWebhooks(calls)).toEqual([{ url: TUNNEL, secret_token: SECRET, allowed_updates: ["message", "callback_query"] }]);
+    expect(lines).toContainEqual(expect.objectContaining({ event: "telegram_webhook_registered", url: TUNNEL }));
+  });
+
+  it("restores the production webhook when stopped", async () => {
+    const { channel, calls } = await setup();
+    const { lines, logger } = logged();
+
+    await webhookLifecycle({ bot: channel.bot, plan: { register: TUNNEL, restoreOnExit: PRODUCTION }, secret: SECRET, logger }).stop();
+
+    expect(setWebhooks(calls)).toEqual([{ url: PRODUCTION, secret_token: SECRET, allowed_updates: ["message", "callback_query"] }]);
+    expect(lines).toContainEqual(expect.objectContaining({ event: "telegram_webhook_restored", url: PRODUCTION }));
+  });
+
+  it("stops without a call when there is nothing to restore", async () => {
+    const { channel, calls } = await setup();
+
+    await webhookLifecycle({ bot: channel.bot, plan: { register: PRODUCTION }, secret: SECRET, logger: silentLogger }).stop();
+
+    expect(calls).toEqual([]);
+  });
+
+  it("restores once when stopped twice", async () => {
+    const { channel, calls } = await setup();
+    const webhooks = webhookLifecycle({ bot: channel.bot, plan: { register: TUNNEL, restoreOnExit: PRODUCTION }, secret: SECRET, logger: silentLogger });
+
+    await Promise.all([webhooks.stop(), webhooks.stop()]);
+    await webhooks.stop();
+
+    expect(setWebhooks(calls)).toHaveLength(1);
+  });
+
+  it("logs a failed restore with the recovery command and never the token or secret", async () => {
+    for (const failure of ["network", { error_code: 401, description: "Unauthorized" }] as const) {
+      const { channel } = await setup([], { failCall: (call) => (call.method === "setWebhook" ? failure : undefined) });
+      const { lines, logger, count } = logged();
+
+      await expect(
+        webhookLifecycle({ bot: channel.bot, plan: { register: TUNNEL, restoreOnExit: PRODUCTION }, secret: SECRET, logger }).stop(),
+      ).resolves.toBeUndefined();
+
+      expect(count("telegram_webhook_restore_failed")).toBe(1);
+      expect(lines).toContainEqual(expect.objectContaining({ event: "telegram_webhook_restore_failed", recovery: "npm run webhook:production" }));
+      const output = JSON.stringify(lines);
+      expect(output).not.toContain("123:TEST");
+      expect(output).not.toContain(SECRET);
+    }
+  });
+
+  it("gives up a hanging restore after its timeout", async () => {
+    const { channel } = await setup([], { failCall: (call) => (call.method === "setWebhook" ? "hang" : undefined) });
+    const { logger, count } = logged();
+    const started = Date.now();
+
+    await webhookLifecycle({ bot: channel.bot, plan: { register: TUNNEL, restoreOnExit: PRODUCTION }, secret: SECRET, logger, timeoutMs: 50 }).stop();
+
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(count("telegram_webhook_restore_failed")).toBe(1);
   });
 });

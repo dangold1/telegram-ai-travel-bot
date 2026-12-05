@@ -3,6 +3,13 @@ import { flightBadges, formatPrice } from "../lib/flights";
 import type { FlightOption, TravelSnapshot } from "../types/travel";
 import { FlightCard } from "./FlightCard";
 
+/** The catalog covers every country, so a full list would be hundreds of names. */
+const MAX_LISTED_CITIES = 12;
+const cityList = (cities: string[]) =>
+  cities.length > MAX_LISTED_CITIES
+    ? `${cities.slice(0, MAX_LISTED_CITIES).join(", ")} and ${cities.length - MAX_LISTED_CITIES} more`
+    : cities.join(", ");
+
 export type FlightResultsProps = {
   travel: TravelSnapshot | null; // renders nothing when null
 };
@@ -17,9 +24,9 @@ export function FlightResults({ travel }: FlightResultsProps) {
         title="This route is not available."
         detail={
           travel.destinationsFromOrigin?.length
-            ? `Flights from ${travel.context.origin} go to: ${travel.destinationsFromOrigin.join(", ")}`
+            ? `Flights from ${travel.context.origin} go to: ${cityList(travel.destinationsFromOrigin)}`
             : travel.supportedCities?.length
-              ? `Supported cities: ${travel.supportedCities.join(", ")}`
+              ? `Supported cities: ${cityList(travel.supportedCities)}`
               : undefined
         }
       />

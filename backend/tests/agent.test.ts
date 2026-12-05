@@ -497,6 +497,14 @@ describe("prompt by capability", () => {
       expect(prompt).toContain("Search economy unless the traveler asks for business");
     }
   });
+
+  it("tells the model to name a few destinations, never the whole city list, for a route that is not served", async () => {
+    for (const prompt of [await promptFor(true), await promptFor()]) {
+      expect(prompt).toContain("name up to five of the cities flown to from the origin");
+      expect(prompt).toContain("one main airport in every country");
+      expect(prompt).not.toContain("list the supported cities");
+    }
+  });
 });
 
 describe("createModels", () => {

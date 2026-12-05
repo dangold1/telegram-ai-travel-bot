@@ -376,7 +376,8 @@ Rules:
 -   The Web UI reads the transcript from `messages`.
 -   LangGraph restores the Agent state through `PostgresSaver`, using the conversation's `thread_id`.
 -   Only the new user message is sent to the Agent; the transcript is never replayed into it.
--   `PostgresSaver.setup()` and the application migrations run once at startup, not per request. The migrations are `001_init`, `002_telegram_delivery_retry` and `003_message_cancelled`, recorded in `schema_migrations`.
+-   `PostgresSaver.setup()` and the application migrations run once at production startup, not per request; in development they run only through `npm run db:migrate` (7.3). The migrations are `001_init`, `002_telegram_delivery_retry` and `003_message_cancelled`, recorded in `schema_migrations`.
+-   Migrations are additive or widening only (new tables, columns and indexes; a check constraint dropped and re-added wider), never dropping, renaming or deleting, so the code still running on the other environment keeps working on the shared database. A test enforces it.
 -   A cancelled run leaves a `cancelled` user message and no assistant message; its turn, and a search it ran, are removed from the checkpointed thread.
 -   No run state is stored: the registry of active runs lives in the process (section 9).
 -   No separate memory service or custom memory infrastructure.
@@ -392,7 +393,7 @@ Trade-offs:
 
 -   Requests use the pooled Neon connection string (`DATABASE_URL`) through a small `pg` pool with an `error` listener, because Neon drops idle connections when it scales to zero.
 -   Migrations and `PostgresSaver.setup()` use the direct connection string (`DATABASE_URL_UNPOOLED`).
--   Local development and the deployed demo can share one Neon branch or use separate branches; they differ only in the connection strings.
+-   Local development and the deployed demo share one Neon branch on purpose (7.3).
 
 ------------------------------------------------------------------------
 
@@ -418,6 +419,7 @@ GEMINI_MODEL=gemini-3.5-flash-lite
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_WEBHOOK_SECRET=
 TELEGRAM_WEBHOOK_URL=
+TELEGRAM_PRODUCTION_WEBHOOK_URL=
 
 # Web session security
 SESSION_SECRET=
@@ -437,7 +439,8 @@ Rules:
 -   No secret is prefixed with `VITE_`; Vite exposes those to the browser.
 -   Required variables are validated at backend startup with Zod. Startup fails with the names of the missing variables.
 -   `TELEGRAM_WEBHOOK_SECRET` uses only letters, digits, `_` and `-`, as Telegram requires.
--   `TELEGRAM_WEBHOOK_URL` is optional. When set, the server registers the webhook at startup, for `message` and `callback_query` updates.
+-   `NODE_ENV` selects the webhook: `production` always registers `${RENDER_EXTERNAL_URL}/webhooks/telegram` (and requires `RENDER_EXTERNAL_URL`); `development` registers `TELEGRAM_WEBHOOK_URL` (the local tunnel) when it is set, and then requires `TELEGRAM_PRODUCTION_WEBHOOK_URL`, which it registers again on shutdown. Both are ignored in production. Webhooks are registered for `message` and `callback_query` updates.
+-   `TELEGRAM_BOT_TOKEN` and `TELEGRAM_WEBHOOK_SECRET` have the same values locally and on Render, so either side can register production's webhook.
 -   `GEMINI_MODEL` holds the exact ID of a model that the API key lists as available and that supports function calling.
 -   In production, secrets are configured in the Render environment.
 -   Deployment tooling may keep its own keys in the local `.env` (for example a Render API key). The application never reads them and they are never set on the service.
@@ -481,7 +484,10 @@ Root scripts:
     "build": "npm run build -w frontend && npm run build -w backend",
     "start": "npm run start -w backend",
     "test": "npm run test -w backend && npm run test -w frontend",
-    "typecheck": "npm run typecheck -w shared && npm run typecheck -w backend && npm run typecheck -w frontend"
+    "typecheck": "npm run typecheck -w shared && npm run typecheck -w backend && npm run typecheck -w frontend",
+    "db:migrate": "npm run db:migrate -w backend",
+    "webhook:status": "npm run webhook:status -w backend",
+    "webhook:production": "npm run webhook:production -w backend"
   }
 }
 ```
@@ -490,9 +496,18 @@ In development, Vite proxies `/api` to the backend so the UI never hardcodes a b
 
 ### 7.3 Local Telegram testing
 
-Telegram webhooks need a public HTTPS endpoint. Locally, open a temporary HTTPS tunnel to the backend and start the server with `TELEGRAM_WEBHOOK_URL` set to the tunnel URL. One bot token has one webhook, so a local run with that variable set takes the webhook away from the deployed service; use a separate development bot or leave it unset once the demo is live.
+Local development and production use the same bot and the same database; only the webhook differs. Telegram keeps one webhook per bot token, and whichever side registered it last receives every message:
 
-The server starts by applying pending migrations to whatever database `DATABASE_URL_UNPOOLED` points at. A local run whose `.env` holds the production connection strings therefore migrates and writes to production data; a separate Neon branch for development avoids that (`docs/04-next-decisions.md`, decision 6).
+1.  `ngrok http --url=<your-domain>.ngrok-free.dev 3000` (a fixed ngrok domain, so `TELEGRAM_WEBHOOK_URL` never changes).
+2.  `npm run dev` with `NODE_ENV=development`: the server registers `TELEGRAM_WEBHOOK_URL` (`telegram_webhook_registered`). Production stops receiving Telegram messages meanwhile.
+3.  Ctrl+C (SIGINT) or SIGTERM: before closing, the server registers `TELEGRAM_PRODUCTION_WEBHOOK_URL` again (`telegram_webhook_restored`). A watch-mode restart after an edit does the same, and the new process takes the webhook again. The backend runs under Node's `--watch` (with tsx as loader) rather than `tsx watch`, because `tsx watch` kills the server outright on a second signal, and Ctrl+C delivers one from the terminal and one forwarded by npm. The hand-back runs once, even on a second signal, gives up after 5 seconds and never blocks the exit; a failure is logged as `telegram_webhook_restore_failed` with the recovery command.
+4.  After a crash or `kill -9` nothing is handed back: `npm run webhook:status` shows the URL Telegram uses now, and `npm run webhook:production` restores production. A Render deploy or restart also registers production again.
+
+Because the database is shared, a development start changes nothing in it:
+
+-   It applies no migration. It checks that none is pending (`database_checked`) and otherwise stops; `npm run db:migrate` applies them deliberately, to the shared database.
+-   It does not fail runs left pending or processing (those may be production's runs in flight) and does not re-send stored Telegram replies. Production does both at its startup.
+-   Messages sent while local holds the webhook are real conversations, stored in the production database.
 
 Long polling is not used.
 
@@ -515,9 +530,9 @@ One Node Web Service serves the built React files, the REST and SSE endpoints, a
 | Start command | `npm start` |
 | Health check path | `/healthz` |
 | Pull request previews | Off (a preview would register the bot's webhook) |
-| Environment | Every variable in section 6 except `PORT` and `TELEGRAM_WEBHOOK_URL`, with `NODE_ENV=production` |
+| Environment | Every variable in section 6 except `PORT`, `TELEGRAM_WEBHOOK_URL` and `TELEGRAM_PRODUCTION_WEBHOOK_URL`, with `NODE_ENV=production` |
 
-`TELEGRAM_WEBHOOK_URL` is not set on Render: the server registers `${RENDER_EXTERNAL_URL}/webhooks/telegram`, the public URL Render gives every web service. The variable is only for a local tunnel.
+The two webhook URL variables are for local development only. On Render the server always registers `${RENDER_EXTERNAL_URL}/webhooks/telegram`, the public URL Render gives every web service, so every deploy and restart takes the webhook back for production.
 
 ### 8.2 Deployment steps
 
@@ -530,7 +545,7 @@ Deployment is scripted, with no Dashboard steps:
 5.  Confirm that the server registered the Telegram webhook (Telegram `getWebhookInfo` shows the Render URL and no error).
 6.  Run the reference scenario in the Web chat and in Telegram.
 7.  Later pushes to `main` deploy automatically. A single variable is changed with `PUT /v1/services/{id}/env-vars/{key}`, which leaves the others untouched.
-8.  Keep the demo URL and the bot available during the review period. Do not run the local server against the same database and bot meanwhile: its start-up marks in-flight runs failed, and a local `TELEGRAM_WEBHOOK_URL` takes the webhook back.
+8.  Keep the demo URL and the bot available during the review period. A local run with a tunnel takes the bot until it stops (7.3); check with `npm run webhook:status` afterwards.
 
 ### 8.3 Deployment availability
 

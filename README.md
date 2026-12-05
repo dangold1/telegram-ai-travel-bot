@@ -17,8 +17,8 @@ Assistant: (keeps the route, date and stop preference, searches again with the n
 
 | Channel | Where |
 |---|---|
-| Web chat | Not deployed yet. Locally: `npm run dev`, then http://localhost:5173 |
-| Telegram | https://t.me/navan_travel_ai_assistant_bot (answers while a backend with the webhook registered is running) |
+| Web chat | https://telegram-ai-travel-bot.onrender.com (Render Free: the first request after a pause takes about a minute). Locally: `npm run dev`, then http://localhost:5173 |
+| Telegram | https://t.me/navan_travel_ai_assistant_bot (answered by production on Render, or by a local dev server while it holds the webhook) |
 
 ## Conversation model
 
@@ -91,7 +91,7 @@ neon deploy
 npm run dev
 ```
 
-`npm run dev` starts the backend on port 3000 and the Web UI on http://localhost:5173. The backend applies its database migrations at startup, to whatever database `.env` points at.
+`npm run dev` starts the backend on port 3000 and the Web UI on http://localhost:5173. In development the backend does not migrate the database; it stops if a migration is pending (see below).
 
 | Command | What it does |
 |---|---|
@@ -100,12 +100,56 @@ npm run dev
 | `npm start` | Run the built backend, which also serves the built Web UI |
 | `npm test` | Backend tests, then frontend tests (no network needed) |
 | `npm run typecheck` | Typecheck all three workspaces |
+| `npm run db:migrate` | Apply pending migrations to the database in `.env` (the shared production database) |
+| `npm run webhook:status` | Show which URL Telegram delivers the bot's messages to now, and its last error |
+| `npm run webhook:production` | Hand the bot back to production (after local dev stopped without doing it) |
 
 Every environment variable is listed in [.env.example](.env.example) and explained in [docs/03](docs/03-architecture-stack-delivery.md) section 6.
 
-### Telegram locally
+## Local development and production
 
-Telegram needs a public HTTPS endpoint. Open a tunnel to port 3000, set `TELEGRAM_WEBHOOK_URL` to `https://<tunnel-host>/webhooks/telegram` and start the server: it registers the webhook itself. One bot token has one webhook, so a local run takes it away from any deployed service; use a separate bot for development.
+The same code runs locally and on Render, with the same Telegram bot and the same Neon database. Only the webhook differs, and `NODE_ENV` selects it:
+
+| | Local (`.env`) | Production (Render) |
+|---|---|---|
+| `NODE_ENV` | `development` | `production` |
+| Webhook registered at start | `TELEGRAM_WEBHOOK_URL`, the ngrok tunnel (only if set) | `${RENDER_EXTERNAL_URL}/webhooks/telegram`, always (Render sets `RENDER_EXTERNAL_URL`) |
+| On Ctrl+C / SIGTERM | Registers `TELEGRAM_PRODUCTION_WEBHOOK_URL` again | Nothing |
+| Migrations at start | None; stops if one is pending | Applied |
+| Fails runs a crash left pending, re-sends stored Telegram replies | No | Yes |
+| Bot token and webhook secret | Same values as production | Source of truth |
+
+**One webhook per bot.** Telegram delivers a bot's messages to one webhook URL only: whichever side registered last. While local dev runs with a tunnel, production receives no Telegram messages (the Web chat on Render keeps working). There is no second bot and no queue in between.
+
+### Run Telegram locally
+
+1. In `.env`: `NODE_ENV=development`, `TELEGRAM_WEBHOOK_URL=https://<your-domain>.ngrok-free.dev/webhooks/telegram`, `TELEGRAM_PRODUCTION_WEBHOOK_URL=https://<service>.onrender.com/webhooks/telegram`, and `TELEGRAM_BOT_TOKEN` / `TELEGRAM_WEBHOOK_SECRET` with the same values as on Render. With a different secret, production would reject every message after the hand-back.
+2. Start the tunnel on your fixed ngrok domain: `ngrok http --url=<your-domain>.ngrok-free.dev 3000`.
+3. `npm run dev`. The log shows `telegram_webhook_registered` with the ngrok URL; messages to the bot now reach your machine.
+4. Stop with Ctrl+C. The server registers production's webhook again before it exits (`telegram_webhook_restored`). The same happens when watch mode restarts the server after an edit; the new process then takes the webhook again. The hand-back runs once even if you press Ctrl+C twice, and gives up after 5 seconds so the exit never hangs.
+
+Without `TELEGRAM_WEBHOOK_URL`, local dev leaves the webhook alone and production keeps the bot.
+
+**If local dev did not hand the bot back** (crash, `kill -9`, closed terminal, no network at exit, or `telegram_webhook_restore_failed` in the log):
+
+```bash
+npm run webhook:status       # which URL Telegram uses now
+npm run webhook:production   # register production's webhook again
+```
+
+A Render deploy or restart also registers production again.
+
+### One database for both
+
+Local development writes real conversations to the production database. To keep it safe:
+
+- Local startup applies no migration. If one is pending it stops with `Pending database migrations ... Run npm run db:migrate`; run that only on purpose, since it changes the production schema. Render applies migrations at every deploy.
+- Migrations only add tables, columns and indexes or widen a check, never drop, rename or delete (a test enforces it), so old and new code both work on the shared schema.
+- Local startup does not fail runs left pending or processing (they may be production's runs in flight) and does not re-send stored Telegram replies; production does both.
+
+### Render settings
+
+`NODE_ENV=production`, the same `TELEGRAM_BOT_TOKEN` and `TELEGRAM_WEBHOOK_SECRET` as locally, and no `TELEGRAM_WEBHOOK_URL` / `TELEGRAM_PRODUCTION_WEBHOOK_URL` (ignored there anyway). Pull request previews stay off, because a preview would take the webhook. Details: [docs/03](docs/03-architecture-stack-delivery.md) sections 7.3 and 8.
 
 ## Repository layout
 
@@ -128,13 +172,25 @@ docs/       specifications 01 to 04
 
 ## Known limitations
 
-- The flight data is a fixed sample dataset of 11 cities. There is no real provider and no booking.
+- The flight data is a fixed sample dataset: one main airport per country (224 cities). Routes and carriers come from OpenFlights as of June 2014, with known later changes applied; schedules and prices are synthetic. There is no real provider and no booking.
 - One backend instance: the per-conversation lock and the registry of running runs are in memory.
 - Web and Telegram conversations are not linked.
 - A message sent during a run waits for it; it does not interrupt it.
 - After a page reload during a run, the reply appears only on the next reload, and the run can no longer be cancelled from that page.
 - The Telegram flight list is sent once; if that send fails for a network reason it is not repeated.
-- Tests: the backend runner, service and Web route are covered, including cancellation. The Telegram buttons, status message and the Web cancel UI have no automated tests yet, and one older Telegram test (`answers a private text message through the Bot API`) fails because it asserts the previous behavior. `npm test` therefore stops after the backend suite; `npm run test -w frontend` runs the frontend suite, which passes.
+- Tests: the backend runner, service, Web route, Telegram delivery and the webhook hand-back are covered, including cancellation. The Telegram buttons, status message and the Web cancel UI have no automated tests yet.
+- One bot webhook: while local dev holds it, production gets no Telegram messages; after a local crash it stays on the tunnel until `npm run webhook:production` or the next Render deploy.
+
+## Data sources
+
+The world flight catalog (`backend/src/agent/tools/worldFlights.json`) is generated by `backend/scripts/generate-world-flights.ts` from the [OpenFlights](https://openflights.org/data) airport, airline and route database (pinned commit, checksums verified). It contains information from OpenFlights, which is made available under the [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/); the generated file is a derived database under the same license.
+
+- Routes and operating carriers are real as of June 2014 (codeshares excluded). Later changes applied by the generator (best effort): defunct, renamed and misnamed airlines (reviewed from its `--carriers` list), Ukraine's closed airspace, closed airports (Tripoli International → Mitiga, Khartoum, Sanaa), the airspace bans between Russia/Belarus and the EU, UK, US and Canada, no trips between Israel and countries Israelis cannot travel to, and a few current main airports and city names.
+- One-stop flights exist only where one airline flies both legs through a hub, with at most a 50 % detour.
+- Departure times, durations and prices are synthetic and deterministic. Times use each airport's UTC offset on 15 January (northern winter; daylight time in the southern hemisphere), taken from Node's time-zone data: regenerating with the same Node version gives the same file (the versions used are recorded in the file's `generatedWith`).
+- The eleven hand-written cities of `handCatalog.ts` (including the Tel Aviv–London reference scenario) are not generated.
+
+Regenerate with `npx tsx backend/scripts/generate-world-flights.ts` (`--carriers` also prints every airline with its flight count). The generator reads only the hand-written catalog, so it also works when the JSON file is missing.
 
 ## What I would improve with more time
 

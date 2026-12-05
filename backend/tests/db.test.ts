@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { createTelegramUpdateRepository } from "../src/channels/telegram.updates.js";
 import { createConversationRepository } from "../src/conversations/conversation.repository.js";
 import { createMessageRepository } from "../src/conversations/message.repository.js";
-import { migrate } from "../src/db/migrate.js";
+import { migrate, pendingMigrations } from "../src/db/migrate.js";
 import type { Db } from "../src/db/pool.js";
 import { createTestDb } from "./helpers.js";
 
@@ -30,6 +30,30 @@ describe("migrate", () => {
     const { migrations } = await import("../src/db/migrations/index.js");
     for (const statement of migrations.find((m) => m.id === "002_telegram_delivery_retry")!.statements) {
       await db.query(statement);
+    }
+  });
+
+  it("lists pending migrations without changing the database", async () => {
+    const pglite = new PGlite();
+    const fresh: Db = { query: (text, params) => pglite.query(text, params as any[]) };
+    const tables = async () => (await fresh.query("select count(*)::int as n from information_schema.tables where table_schema = 'public'")).rows[0]!.n;
+
+    expect(await pendingMigrations(fresh)).toEqual(["001_init", "002_telegram_delivery_retry", "003_message_cancelled"]);
+    expect(await tables()).toBe(0);
+    await migrate(fresh);
+    expect(await pendingMigrations(fresh)).toEqual([]);
+  });
+
+  // Local development and production share one database, so a migration must keep the previous
+  // code working: add tables, columns and indexes, or widen a check; never remove or rename.
+  it("has only additive or widening migrations", async () => {
+    const { migrations } = await import("../src/db/migrations/index.js");
+    for (const migration of migrations) {
+      const sql = migration.statements.join("\n");
+      expect(sql, migration.id).not.toMatch(/\b(drop\s+(table|column)|rename|truncate|delete\s+from)\b/i);
+      for (const [, name] of sql.matchAll(/drop\s+constraint\s+if\s+exists\s+(\w+)/gi)) {
+        expect(sql, `${migration.id} re-adds ${name}`).toMatch(new RegExp(`add\\s+constraint\\s+${name}\\b`, "i"));
+      }
     }
   });
 });

@@ -294,10 +294,19 @@ The MVP has one tool. There are no trip CRUD tools and no booking tool. Comparin
 |---|---|
 | Purpose | Search the sample flight dataset for a route and date, filtered by the traveler's preferences |
 | Kind | Read-only against the dataset. Updates the `travel` value in Agent state |
-| Data | A fixed, deterministic dataset in `sampleFlights.ts`: 11 cities (Tel Aviv, London, New York, Paris, Frankfurt, Amsterdam, Berlin, Dubai, Rome, Barcelona, San Francisco), 40 routes and 114 flights on real airlines, priced in USD. Tel Aviv connects to every other city in both directions; ten more pairs connect the hubs (LHR-JFK, LHR-CDG, LHR-FRA, LHR-DXB, LHR-SFO, JFK-CDG, JFK-SFO, JFK-DXB, CDG-FCO, AMS-BER). The Tel Aviv to London route carries the reference scenario |
+| Data | A fixed, deterministic dataset of 224 cities (one main airport per country), about 17,000 routes and 26,000 flights, priced in USD. Two parts: the hand-written catalog in `handCatalog.ts` (11 cities: Tel Aviv, London, New York, Paris, Frankfurt, Amsterdam, Berlin, Dubai, Rome, Barcelona, San Francisco; 40 routes and 114 flights; it carries the reference scenario on Tel Aviv to London) and the world catalog in `worldFlights.json`, generated from OpenFlights (see below). Pairs between two hand-written cities come only from the hand-written catalog |
 | Result size | At most 5 options per direction, sorted by price |
 
-Each flight template has local departure and arrival times (winter time), the duration with layovers included, its connection airports with the layover time at each (`via`; `stops` is their count, at most 2), the aircraft, the weekdays it operates (daily when absent) and an economy base price. Low-cost carriers (Wizz Air, easyJet, Vueling, Transavia) have no business cabin and no checked bag in the fare. On every route and every weekday at least two flights operate, and one of them is a daily full-service flight.
+Each flight template has local departure and arrival times (hand-written rows: northern winter; generated rows: each airport's UTC offset on 15 January, which is daylight time in the southern hemisphere), the duration with layovers included, its connection airports with the layover time at each (`via`; `stops` is their count, at most 2), the aircraft, the weekdays it operates (daily when absent) and an economy base price. Low-cost carriers have no business cabin and no checked bag in the fare. On every hand-written route and every weekday at least two flights operate, and one of them is a daily full-service flight; every generated route has a daily flight, full-service where a full-service carrier flies it.
+
+The world catalog is written by `backend/scripts/generate-world-flights.ts` from the OpenFlights airport, airline and route database (ODbL 1.0, pinned commit with checksums; route data as of June 2014):
+
+-   Cities: the country's busiest airport in the data (a few overridden to today's main airport: IST, SVO, IKA, BGW, ZAG, PZU, ADE), with the country name and the city's other airport codes as aliases; the hand-written cities carry their country names too. Ukraine has no city (no civil flights).
+-   Names: city names, codes and aliases each belong to one city. A city name may read like another city's code ("Sal" and SAL): three capital letters are looked up as a code, anything else as a name first.
+-   Nonstop flights: the route's real operating carriers (codeshares excluded; the airline taken from the route's airline record when it is active and matches the code), up to three. One-stop flights: one airline on both legs through a hub, at most a 50 % detour, up to two per pair.
+-   Later changes applied (best effort): defunct, renamed and misnamed airlines; closed airports (Tripoli International's flights moved to Mitiga; Khartoum and Sanaa closed); the airspace bans between Russia/Belarus and the EU, UK, US and Canada (connections through third countries remain); no trips between Israel and Iran, Iraq, Syria, Lebanon, Yemen, Libya, Kuwait, Saudi Arabia, Afghanistan, Pakistan, Algeria, Bangladesh, Brunei or Malaysia, nor through hubs there.
+-   Schedules, durations (great-circle distance, about 800 km/h plus 30 minutes per leg) and prices (`50 + 0.09 × km` USD economy base, connections ×0.85, low-cost ×0.6, ±8 %) are synthetic and deterministic for a given Node version (time zones come from Node's ICU data; the versions are recorded in `generatedWith`). The generator checks unique flight numbers, names and aliases, known airports and that each duration matches the local times and time zones. It imports only `handCatalog.ts`, so it runs without its own output.
+-   Because the catalog is large, the tool indexes routes and city names once at load, its description names a few example cities instead of all of them, `destinationsFromOrigin` lists at most the 12 best-served destinations, and `supportedCities` is not sent (the list would cost thousands of tokens on every later turn).
 
 Pricing is deterministic: `fareFor(template, date, today, cabin)` is `basePrice × weekday × lead time × cabin`, rounded to $5.
 
@@ -361,8 +370,8 @@ export const searchFlights = tool(
   },
   {
     name: "search_flights",
-    description: // the covered cities are listed from CITIES
-      "Search sample flights between two cities on a date. Covered cities: Tel Aviv, London, ... " +
+    description: // the city count comes from CITIES
+      "Search sample flights between two cities on a date. Covers one main airport in every country (224 cities, for example ...); a city, country or airport code can be given. " +
       "Requires origin, destination and departureDate. Optional: returnDate, maxBudget, maxStops " +
       "and cabin (economy unless the traveler asks for business).",
     schema: searchFlightsSchema,

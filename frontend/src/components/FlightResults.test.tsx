@@ -172,4 +172,21 @@ describe("FlightResults", () => {
     expect(screen.getByText("Flights from Rome go to: Tel Aviv, Paris")).toBeInTheDocument();
     expect(screen.queryByText(/Supported cities/)).not.toBeInTheDocument();
   });
+
+  it("shortens a long list of cities to the first twelve and a count", () => {
+    const cities = Array.from({ length: 20 }, (_, i) => `City ${i + 1}`);
+    render(
+      <FlightResults
+        travel={{
+          ...londonSearch,
+          context: { ...londonSearch.context, origin: "Atlantis" },
+          status: "unsupported_route",
+          outbound: [],
+          supportedCities: cities,
+        }}
+      />,
+    );
+
+    expect(screen.getByText(`Supported cities: ${cities.slice(0, 12).join(", ")} and 8 more`)).toBeInTheDocument();
+  });
 });

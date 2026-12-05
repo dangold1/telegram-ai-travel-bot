@@ -15,6 +15,7 @@ import {
   fareFor,
   LAYOVER_AIRPORTS,
   LOW_COST,
+  normalizeName as normalize,
   sampleFlights,
   type City,
   type FlightTemplate,
@@ -23,23 +24,32 @@ import {
 
 const MAX_OPTIONS = 5;
 const MAX_DAYS_AHEAD = 365;
+/** Destinations named when a route is not served: the best-served ones, so the list stays readable. */
+const MAX_DESTINATIONS = 12;
 
-/** Lowercase, without accents, with `-_.,` read as spaces: "Tel-Aviv" and "tel aviv" are the same. */
-const normalize = (text: string) =>
-  text
-    .normalize("NFD")
-    .replace(/\p{M}/gu, "")
-    .toLowerCase()
-    .replace(/[-_.,]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+// The catalog holds tens of thousands of flights, so names and routes are indexed once at load.
+// City names claim a text before airport codes, and codes before aliases: "Sal" is the island in
+// Cape Verde, not San Salvador's airport (SAL). Within each kind the first city in catalog order wins.
+const cityByName = new Map<string, City>();
+for (const nameOf of [(c: City) => [c.city], (c: City) => [c.code], (c: City) => c.aliases]) {
+  for (const city of CITIES) {
+    for (const name of nameOf(city)) {
+      if (!cityByName.has(normalize(name))) cityByName.set(normalize(name), city);
+    }
+  }
+}
+const cityByCode = new Map(CITIES.map((c) => [c.code, c]));
+const flightsByRoute = new Map<string, FlightTemplate[]>();
+for (const f of sampleFlights) {
+  const key = `${f.originCode}-${f.destinationCode}`;
+  flightsByRoute.set(key, [...(flightsByRoute.get(key) ?? []), f]);
+}
 
-const findCity = (text: string): City | undefined => {
-  const wanted = normalize(text);
-  return CITIES.find((c) => [c.city, c.code, ...c.aliases].some((name) => normalize(name) === wanted));
-};
+/** Three capital letters are read as an airport code first ("SAL" is San Salvador), anything else as a name. */
+const findCity = (text: string): City | undefined =>
+  (/^[A-Z]{3}$/.test(text.trim()) ? cityByCode.get(text.trim()) : undefined) ?? cityByName.get(normalize(text));
 
-const airportCity = (code: string) => CITIES.find((c) => c.code === code)?.city ?? LAYOVER_AIRPORTS[code];
+const airportCity = (code: string) => cityByCode.get(code)?.city ?? LAYOVER_AIRPORTS[code];
 
 const invalid = (reason: InvalidSearch["reason"], message: string): InvalidSearch => ({
   error: "invalid_search",
@@ -106,17 +116,24 @@ export function runFlightSearch(input: SearchFlightsInput, now: Date): TravelSna
   };
   const searchedAt = timestamp(now);
 
-  const onRoute = (from: City, to: City) =>
-    sampleFlights.filter((f) => f.originCode === from.code && f.destinationCode === to.code);
+  const onRoute = (from: City, to: City) => flightsByRoute.get(`${from.code}-${to.code}`) ?? [];
 
   if (!origin || !destination || onRoute(origin, destination).length === 0) {
+    // The most flights first; ties keep catalog order (the sort is stable).
+    const served = origin
+      ? CITIES.filter((c) => onRoute(origin, c).length > 0)
+          .sort((a, b) => onRoute(origin, b).length - onRoute(origin, a).length)
+          .slice(0, MAX_DESTINATIONS)
+          .map((c) => c.city)
+      : undefined;
+    // No `supportedCities`: with a city in every country the full list would cost thousands of
+    // tokens on every later turn of the conversation, for a list nobody reads out.
     return {
       context,
       status: "unsupported_route",
       outbound: [],
       inbound: [],
-      supportedCities: CITIES.map((c) => c.city),
-      ...(origin ? { destinationsFromOrigin: CITIES.filter((c) => onRoute(origin, c).length > 0).map((c) => c.city) } : {}),
+      ...(served ? { destinationsFromOrigin: served } : {}),
       searchedAt,
     };
   }
@@ -184,7 +201,8 @@ export function createSearchFlightsTool(now: () => Date = () => new Date()) {
     {
       name: "search_flights",
       description:
-        `Search sample flights between two cities on a date. Covered cities: ${CITIES.map((c) => c.city).join(", ")}. ` +
+        `Search sample flights between two cities on a date. Covers one main airport in every country (${CITIES.length} cities, ` +
+        "for example Tel Aviv, London, New York, Tokyo, Sao Paulo, Nairobi); a city, country or airport code can be given. " +
         "Requires origin, destination and departureDate. " +
         "Optional: returnDate, maxBudget (USD, per flight), maxStops (0 for direct only) " +
         "and cabin (economy unless the traveler asks for business).",

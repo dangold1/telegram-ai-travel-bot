@@ -21,3 +21,12 @@ export async function migrate(db: Db): Promise<string[]> {
   }
   return applied;
 }
+
+/** The ids `migrate` would apply, read without changing the database. */
+export async function pendingMigrations(db: Db): Promise<string[]> {
+  const { rows } = await db.query("select to_regclass('schema_migrations') is not null as present");
+  const done = rows[0]?.present
+    ? new Set((await db.query("select id from schema_migrations")).rows.map((row) => row.id as string))
+    : new Set<string>();
+  return migrations.filter((migration) => !done.has(migration.id)).map((migration) => migration.id);
+}
